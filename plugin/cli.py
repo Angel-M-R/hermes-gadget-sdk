@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as _dt
+import json
+import re
 import socket
 import sys
 import time
@@ -99,8 +101,39 @@ def _cmd_forget(args) -> None:
     print(f"To also remove its chat approval: hermes pairing revoke gadget {device_id}")
 
 
+def _cmd_diag(args) -> None:
+    from .diag import request_report
+
+    store = _store()
+    device_id = _match(store, args.device)
+    if device_id is None:
+        sys.exit(1)
+    path = Path(args.out) if args.out else Path(f"hermes-gadget-diag-{device_id}-{time.strftime('%Y%m%d-%H%M%S')}.txt")
+    try:
+        result = request_report(store.path.parent, device_id)
+        if error := result.get("error"):
+            sys.exit(error)
+        report = json.dumps(result["report"], indent=2)
+        path.write_text(f"Hermes Gadget diagnostics\n\n== report ==\n{report}\n\n== recent log ==\n{result['log']}\n",
+                        encoding="utf-8")
+    except OSError as exc:
+        sys.exit(f"Could not save diagnostics: {exc}")
+    print(f"Saved the report to {path}.")
+
+
+def _version_key(version: object) -> tuple[int, ...] | None:
+    """The leading MAJOR.MINOR.PATCH of a firmware version as numbers, or None when it has none."""
+    if not isinstance(version, str):
+        return None
+    found = re.match(r"([0-9]+)\.([0-9]+)\.([0-9]+)", version)
+    try:
+        return tuple(int(n) for n in found.groups()) if found else None
+    except ValueError:
+        return None
+
+
 def _latest_firmware(rec: dict, name: str, board: str | None, force: bool) -> tuple[bytes, str] | None:
-    """The newest release's app image for the device's board, or None when it already runs it."""
+    """The newest release's app image for the device's board, or None when it already runs it or a newer one."""
     from . import releases
 
     if not board:
@@ -109,9 +142,19 @@ def _latest_firmware(rec: dict, name: str, board: str | None, force: bool) -> tu
         manifest = releases.latest_manifest()
         build = releases.build_for(manifest, board)
         version = manifest["version"]
-        if rec.get("firmware") == version and not force:
-            print(f"{name} already runs {version}, the latest release. --force installs it again.")
-            return None
+        current = rec.get("firmware")
+        if not force:
+            key, release = _version_key(current), _version_key(version)
+            if key is None:
+                sys.exit(f"{name}'s firmware version is unknown ({current or 'not reported'}). --force installs {version} anyway.")
+            if release is None:
+                sys.exit(f"The latest release's version ({version}) can't be compared with {name}'s {current}. --force installs it anyway.")
+            if current == version:
+                print(f"{name} already runs {version}, the latest release. --force installs it again.")
+                return None
+            if key >= release:
+                print(f"{name} runs {current}, at least as new as the latest release ({version}). --force installs {version} anyway.")
+                return None
         print(f"Downloading firmware {version} for {build.get('title') or board}...")
         return releases.download_app(manifest, build), f"Release {version}"
     except releases.ReleaseError as exc:
@@ -282,14 +325,17 @@ def setup_argparse(parser) -> None:
     update.add_argument("--latest", action="store_true",
                         help="Download the newest release's firmware for the device's board instead")
     update.add_argument("--force", action="store_true",
-                        help="With --latest, install even if the device already runs that version")
+                        help="With --latest, install even if the device runs that version, a newer one, or an unknown one")
     update.add_argument("--no-wait", action="store_true", help="Stage it and return; the gateway installs it")
     update.add_argument("--timeout", type=float, default=600, help="Seconds to wait for the install (default 600)")
+    diag = subs.add_parser("diag", help="Save diagnostics from a connected gadget without USB")
+    diag.add_argument("device", help="Device id or name")
+    diag.add_argument("--out", help="Where to save the report")
     parser.set_defaults(func=handle)
 
 
 _COMMANDS = {"devices": _cmd_devices, "ls": _cmd_devices, "forget": _cmd_forget, "info": _cmd_info,
-             "pair": _cmd_pair, "update": _cmd_update}
+             "pair": _cmd_pair, "update": _cmd_update, "diag": _cmd_diag}
 
 
 def handle(args) -> None:

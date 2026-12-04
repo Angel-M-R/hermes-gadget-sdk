@@ -4,6 +4,14 @@
 
 ### Fork integration
 
+- Test the SDK against Hermes Agent v0.23.6. A typed `/new` still asks for confirmation when Hermes reset the previous busy session directly after a CANCEL hold.
+- Keep microphone recordings through a dropped connection on devices with enough free PSRAM. A finished recording waits up to 45 seconds for reconnection before it is discarded. Slow sends retry from the buffer. Adapted from BrOrlandi's [#267](https://github.com/Adolanium/hermes-gadget-sdk/pull/267).
+- Save the status and recent log of a connected, paired gadget over the network with `hermes gadget diag <device>`. Adapted from Adolanium's [#281](https://github.com/Adolanium/hermes-gadget-sdk/pull/281).
+
+- Show command approvals verbatim when the command fits, require the host to approve commands the display cannot show in full, and bind answers to the request ID on Hermes versions with approval cards. Withdraw expired prompts. When a device is unpaired, close the displayed prompt and clear the queue. Backported from [Adolanium](https://github.com/Adolanium/hermes-gadget-sdk/commit/716fac5), [momoshamiko](https://github.com/Adolanium/hermes-gadget-sdk/commit/729ff06) and [ai-ag2026](https://github.com/Adolanium/hermes-gadget-sdk/pull/323).
+
+- Keep `hermes gadget update --latest` from downgrading a device or guessing at an unknown firmware version. `--force` overrides the version comparison. Backported from mforce's [#197](https://github.com/Adolanium/hermes-gadget-sdk/pull/197).
+
 - Integrate upstream/main at `66b4af0f51485830b9598669869a82374d5fcb2a`: AMOLED-1.75C battery curves, the optional per-device battery log, battery indicator follow-ups and a dark screen that stays dark through reconnects. A screen turned off with PWR now also stays off while Wi-Fi or Hermes drops and comes back; prompts, Wi-Fi setup and updates still wake it.
 
 - Retry Windows file-lock contention without a ten-attempt cutoff, retain encoder detents while the app queue is full, stop on failed CPU frequency locks, and avoid rereading firmware images for OTA status updates or while `hermes gadget update` waits for an offline device. Clarify pairing-code expiry and simulator write errors.

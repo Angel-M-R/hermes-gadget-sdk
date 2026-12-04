@@ -53,11 +53,12 @@ from gateway.platforms.base import (
     cache_image_from_url,
 )
 from gateway.platforms.event import MessageEvent, MessageType
+from websockets.exceptions import ConnectionClosed
 
 from . import audio as gaudio
-from . import compat, imaging, ota, runtime, textfmt
+from . import compat, diag, imaging, ota, runtime, textfmt
 from .battery_log import BatteryLog
-from .hub import DeviceHub, DeviceSession, HubDelegate
+from .hub import ActionError, DeviceHub, DeviceSession, HubDelegate
 from .store import DeviceStore
 
 # The device a reply is about to be spoken to. Hermes decides to voice a reply
@@ -115,10 +116,22 @@ class _Prompt:
     text: str
     confirm_id: str = ""
     ttl_s: Optional[float] = None
+    request_id: Optional[str] = None
+    host_only: bool = False
     created: float = field(default_factory=time.monotonic)
 
     def expired(self) -> bool:
-        return self.kind == "slash" and time.monotonic() - self.created > SLASH_CONFIRM_TTL_S
+        return self.ttl_s is not None and time.monotonic() - self.created >= self.ttl_s
+
+
+def shown_command(command: str, display: dict) -> str | None:
+    """Allow a command on the card only when it fits without wrapping or formatting."""
+    cols = display.get("text_cols")
+    if not command or command != command.strip() or not isinstance(cols, int) or len(command) > cols - 2:
+        return None
+    if "  " in command or any(not " " <= ch <= "~" for ch in command):
+        return None
+    return command
 
 
 def transcript_echo(content: str) -> Optional[str]:
@@ -173,6 +186,7 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
         self._turns: Dict[str, str] = {}
         self._watch_task: Optional[asyncio.Task] = None
         self._update_task: Optional[asyncio.Task] = None
+        self._diag_task: Optional[asyncio.Task] = None
         self._installing: Dict[str, asyncio.Task] = {}  # device id -> staged update being installed
         self._registry_key = "default"
         self._prompts: Dict[str, List[_Prompt]] = {}  # device id -> questions, oldest (shown) first
@@ -214,6 +228,7 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
         runtime.register(self._registry_key, self)
         self._watch_task = asyncio.create_task(self._watch_pairing())
         self._update_task = asyncio.create_task(self._watch_updates())
+        self._diag_task = asyncio.create_task(self._watch_diagnostics())
         self._mark_connected()
         self._wire_plugin_handlers(None)
         logger.info("[%s] devices connect to %s://<this host>:%s%s", self.name,
@@ -222,10 +237,10 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
 
     async def disconnect(self) -> None:
         runtime.unregister(self._registry_key, self)
-        for task in (self._watch_task, self._update_task):
+        for task in (self._watch_task, self._update_task, self._diag_task):
             if task:
                 task.cancel()
-        self._watch_task = self._update_task = None
+        self._watch_task = self._update_task = self._diag_task = None
         if self._hub:
             await self._hub.stop()
             self._hub = None
@@ -257,6 +272,9 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
             await self._claim_home(session)
             await self._show_prompt(session)  # a question asked while it was away
             return
+        prompts = self._prompts.pop(session.device_id, [])
+        if prompts:
+            await session.close_prompt(prompts[0].id)
         cached = self._store.pairing_for(session.device_id)
         if cached:
             await session.send_pairing(*cached)
@@ -298,7 +316,26 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
                 except Exception as exc:
                     logger.debug("[%s] pairing sync failed for %s: %s", self.name, session.device_id, exc)
 
-    # -- firmware updates -------------------------------------------------------------
+    # -- requests from the local CLI --------------------------------------------------
+
+    async def _watch_diagnostics(self) -> None:
+        while self._hub is not None:
+            for request, device_id in diag.pending_reports(self._store.path.parent):
+                session = self._hub.get(device_id)
+                if session is None or session.closed:
+                    result = {"error": "The gadget is offline. Use hermes-gadget diag over USB."}
+                else:
+                    try:
+                        result = await session.request_diag()
+                    except ActionError as exc:
+                        result = {"error": str(exc)}
+                    except ConnectionClosed:
+                        result = {"error": "The gadget disconnected. Reconnect it or use USB."}
+                try:
+                    diag.complete_report(request, result)
+                except OSError as exc:
+                    logger.warning("Could not save diagnostics for %s: %s", device_id, exc)
+            await asyncio.sleep(1)
 
     async def _watch_updates(self) -> None:
         """Install firmware staged with 'hermes gadget update' once its device is online."""
@@ -390,6 +427,9 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
             user_id=session.device_id, user_name=session.name, channel_prompt=session.prompt_context(), **kw)
 
     async def on_text(self, session: DeviceSession, msg_id: str, text: str) -> None:
+        # Hermes can reset a busy session immediately and never send a confirmation.
+        # A subsequent typed command must not inherit the physical hold's approval.
+        self._new_requested.pop(session.device_id, None)
         await self.handle_message(self._event(session, msg_id, text, message_type=MessageType.TEXT))
 
     async def on_utterance(self, session: DeviceSession, msg_id: str, wav: bytes, seconds: float) -> None:
@@ -534,11 +574,20 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
         session = self._session(prompt.chat_id)
         if session is None or not session.paired:
             return SendResult(success=False, error="gadget not connected")
-        text = prompt.command.strip()
-        if prompt.description:
-            text = f"{text}\n{prompt.description}"
+        command = shown_command(prompt.command, session.display)
+        request_id = getattr(prompt, "request_id", None)
+        if command is None:
+            compat.approval_deny_only(prompt.session_key, request_id)
+            title = "Can't show this command"
+            text = "Approve or deny it on the Hermes host."
+        else:
+            title = "Allow this command?"
+            text = command
+            if prompt.description:
+                text += "\n" + textfmt.for_device(prompt.description, session.charset)
         question = _Prompt(id=uuid.uuid4().hex[:8], kind="approval", session_key=prompt.session_key,
-                           title="Allow this command?", text=textfmt.for_device(text, session.charset))
+                           title=title, text=text, ttl_s=compat.approval_timeout_s(),
+                           request_id=request_id, host_only=command is None)
         return await self._ask(session, question)
 
     async def _ask(self, session: DeviceSession, prompt: _Prompt) -> SendResult:
@@ -573,15 +622,18 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
             await self._show_prompt(session)
 
     async def on_prompt_reply(self, session: DeviceSession, prompt_id: str, yes: bool) -> None:
+        if not session.paired:
+            return
         prompt = self._take_prompt(session.device_id, prompt_id)
         if prompt is None or prompt.expired():
             await session.send_notice("That question has expired")
+        elif prompt.host_only and yes:
+            self._prompts[session.device_id].insert(0, prompt)
+            await session.send_notice("Approve this command on the host")
         elif prompt.kind == "slash":
             await self._answer_slash(session, prompt.session_key, prompt.confirm_id, "once" if yes else "cancel")
         else:
-            from tools.approval import resolve_gateway_approval
-
-            if resolve_gateway_approval(prompt.session_key, "once" if yes else "deny"):
+            if compat.resolve_approval(prompt.session_key, "once" if yes else "deny", prompt.request_id):
                 await session.send_notice("Approved" if yes else "Denied")
             else:
                 await session.send_notice("That approval has expired")

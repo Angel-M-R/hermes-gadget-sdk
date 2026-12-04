@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "hg/crypto.hpp"
 #include "hg/hal.hpp"
 #include "hg/json.hpp"
+#include "hg/recording.hpp"
 #include "hg/ui.hpp"
 #include "hg/vad.hpp"
 
@@ -64,6 +66,8 @@ struct DeviceProfile {
   // continues the same recording. Applies to every TALK release, holding the
   // screen included. 0 ends the recording at the release.
   uint16_t talk_release_grace_ms = 0;
+  // A buffer allocated in PSRAM by the port and released with std::free.
+  void* (*recording_alloc)(size_t) = nullptr;
 };
 
 // A device-side capability the agent may invoke. `params` is a JSON-schema
@@ -197,6 +201,7 @@ class App {
   void h_image_end(const json::Value& m);
   void h_action(const json::Value& m);
   void h_ping(const json::Value& m);
+  void h_diag(const json::Value& m);
   void h_notice(const json::Value& m);
   void h_error(const json::Value& m);
   void h_prompt(const json::Value& m);
@@ -228,11 +233,12 @@ class App {
   json::Value power_value() const;
   json::Value status_value() const;
   std::string diag_report();
+  json::Value diag_value();
   std::string setting(std::string_view key, std::string_view fallback = {}) const;
   void connect_now();
   void schedule_reconnect();
   void drop_session(std::string_view reason);
-  void send(const json::Value& msg);
+  bool send(const json::Value& msg);
   void send_hello();
   bool can_talk() const;
   void start_listening(bool hands_free);
@@ -240,6 +246,10 @@ class App {
   void release_talk(uint32_t released_at);
   void finish_listening();
   void cancel_listening(std::string_view why);
+  bool send_audio_start();
+  bool send_mic_frame(const void* samples, size_t size);
+  void pump_recording();
+  void discard_recording(std::string_view why);
   void stop_playback();
   void cancel_turn();
   bool known_setting(std::string_view key) const;
@@ -343,6 +353,12 @@ class App {
   bool hands_free_ = false;
   uint8_t mic_stream_ = 0;
   uint16_t mic_seq_ = 0;
+  RecordingBuffer recording_;
+  enum class Recording : uint8_t { None, Capturing, Uploading };
+  Recording recording_state_ = Recording::None;
+  bool recording_started_ = false;
+  uint32_t recording_duration_ms_ = 0;
+  std::optional<uint32_t> recording_deadline_;
   std::string request_id_;
   std::string active_turn_;
   bool turn_done_ = false;
