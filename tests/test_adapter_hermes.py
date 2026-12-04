@@ -453,6 +453,22 @@ def test_command_approvals_queue_on_the_device(gadget, make_sim, monkeypatch):
     assert resolved == [("sk", "once")]
 
 
+def test_revoking_pairing_dismisses_the_displayed_approval(gadget, make_sim):
+    sim = _paired_sim(gadget, make_sim)
+    device_id = sim.status()["device_id"]
+    first = gadget.run(gadget.adapter.send_exec_approval(chat_id=device_id, command="echo first", session_key="sk"))
+    second = gadget.run(gadget.adapter.send_exec_approval(chat_id=device_id, command="echo second", session_key="sk"))
+    assert first.success and second.success
+    assert sim.wait_screen("prompt", timeout=5)
+    shown = sim.last_received("prompt")
+
+    gadget.authorized.remove(device_id)
+    assert sim.wait_screen("pairing", timeout=5)
+    gadget.authorized.add(device_id)
+    assert sim.wait_screen("ready", timeout=5), sim.status()
+    assert sim.last_received("prompt.close")["id"] == shown["id"]
+
+
 def test_approval_reply_targets_the_displayed_request(gadget, make_sim, monkeypatch):
     from types import SimpleNamespace
 

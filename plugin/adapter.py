@@ -272,7 +272,9 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
             await self._claim_home(session)
             await self._show_prompt(session)  # a question asked while it was away
             return
-        self._prompts.pop(session.device_id, None)
+        prompts = self._prompts.pop(session.device_id, [])
+        if prompts:
+            await session.close_prompt(prompts[0].id)
         cached = self._store.pairing_for(session.device_id)
         if cached:
             await session.send_pairing(*cached)

@@ -169,7 +169,7 @@ Hermes asks before some actions: destructive commands such as `/new`, a costly m
 
 ### Diagnostics
 
-The gateway can send `{"type":"diag","id":"d1"}` to a paired device. The response includes the same `type` and `id`, the board diagnostics in `report` and up to 16 KiB of recent device log in `log`. A busy device returns an `error` string. Older firmware may ignore the request. USB diagnostics remain available.
+The gateway can send `{"type":"diag","id":"d1"}` to a paired device. The response includes the same `type` and `id`, the board diagnostics in `report` and up to 16 KiB of recent device log in `log`. The device returns an `error` string while recording, uploading a buffered recording, or handling an OTA offer or transfer. Older firmware may ignore the request. USB diagnostics remain available.
 
 ### Device actions
 
