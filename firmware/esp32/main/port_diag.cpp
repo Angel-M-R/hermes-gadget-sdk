@@ -9,15 +9,20 @@
 #include <vector>
 
 #include "esp_app_desc.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_private/panic_internal.h"
 #include "freertos/task.h"
 #include "i2c_scan.hpp"
 #include "sdkconfig.h"
+#if CONFIG_IDF_TARGET_ARCH_RISCV
+#include "riscv/rvruntime-frames.h"
+#endif
 
 namespace hgp::diag {
 namespace {
@@ -33,6 +38,28 @@ SemaphoreHandle_t g_lock = nullptr;
 vprintf_like_t g_next = nullptr;
 char g_line[kLineBytes];
 Parts g_parts;
+
+// What the panic handler saw, kept in RTC memory that a restart leaves alone,
+// so the next boot can report a crash that happened away from a USB cable.
+constexpr uint32_t kCrashMagic = 0x48474352;  // "HGCR"
+constexpr size_t kCrashLog = 768;
+struct CrashRecord {
+  uint32_t magic;
+  uint32_t pc, ra, sp, cause, value;
+  char reason[96];
+  char task[16];
+  uint32_t log_len;
+  char log[kCrashLog];
+};
+RTC_NOINIT_ATTR CrashRecord g_crash;
+bool g_have_crash = false;
+CrashRecord g_last;  // the previous boot's record, copied out of RTC memory at begin()
+
+void copy_str(char* dst, size_t cap, const char* src) {
+  size_t i = 0;
+  for (; src && src[i] && i + 1 < cap; ++i) dst[i] = src[i];
+  dst[i] = 0;
+}
 
 void ring_put(char c) {
   g_ring[g_head] = c;
@@ -156,6 +183,11 @@ hg::json::Value stacks() {
 }  // namespace
 
 void begin() {
+  if (g_crash.magic == kCrashMagic && g_crash.log_len <= kCrashLog) {
+    g_last = g_crash;
+    g_have_crash = true;
+  }
+  g_crash.magic = 0;
   // A few KB of history is enough for a first boot and the minutes before a fault.
   size_t cap = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) ? 8 * 1024 : 2 * 1024;
   g_ring = static_cast<char*>(heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -219,4 +251,70 @@ std::string recent_log() {
   return out;
 }
 
+std::optional<hg::json::Value> take_crash_report() {
+  const esp_reset_reason_t why = esp_reset_reason();
+  const bool fault = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT ||
+                     why == ESP_RST_WDT || why == ESP_RST_BROWNOUT;
+  static bool taken = false;
+  if (!fault || taken) return std::nullopt;
+  taken = true;
+  hg::json::Value r = hg::json::Value::object();
+  r.set("reset_reason", reset_reason());
+  const esp_app_desc_t* app = esp_app_get_description();
+  char elf[17];
+  for (int i = 0; i < 8; ++i) std::snprintf(elf + 2 * i, 3, "%02x", app->app_elf_sha256[i]);
+  r.set("elf_sha256", elf);
+  if (g_have_crash) {
+    char hex[11];
+    auto h = [&](uint32_t v) { std::snprintf(hex, sizeof(hex), "0x%08lx", static_cast<unsigned long>(v)); return std::string(hex); };
+    r.set("reason", g_last.reason).set("task", g_last.task).set("pc", h(g_last.pc)).set("ra", h(g_last.ra))
+        .set("sp", h(g_last.sp)).set("cause", h(g_last.cause)).set("value", h(g_last.value))
+        .set("log", std::string(g_last.log, g_last.log_len));
+  }
+  return r;
+}
+
+void log_crash_report() {
+  if (!g_have_crash) return;
+  ESP_LOGW(TAG, "previous boot crashed: %s in task %s, pc 0x%08lx ra 0x%08lx", g_last.reason, g_last.task,
+           static_cast<unsigned long>(g_last.pc), static_cast<unsigned long>(g_last.ra));
+}
+
 }  // namespace hgp::diag
+
+// The panic handler, wrapped (-Wl,--wrap=esp_panic_handler in CMakeLists.txt):
+// note where and why, and the last log lines, then panic as usual. It runs with
+// the system stopped: no locks, no allocation, no logging.
+extern "C" void __real_esp_panic_handler(panic_info_t* info);
+extern "C" void __wrap_esp_panic_handler(panic_info_t* info) {
+  using namespace hgp::diag;
+  CrashRecord& c = g_crash;
+  c.magic = 0;
+  const char* reason = g_panic_abort && g_panic_abort_details ? g_panic_abort_details
+                       : info->reason ? info->reason : info->description ? info->description : "panic";
+  copy_str(c.reason, sizeof(c.reason), reason);
+  TaskHandle_t task = xTaskGetCurrentTaskHandle();
+  copy_str(c.task, sizeof(c.task), task ? pcTaskGetName(task) : "-");
+  c.pc = reinterpret_cast<uint32_t>(info->addr);
+  c.ra = c.sp = c.cause = c.value = 0;
+#if CONFIG_IDF_TARGET_ARCH_RISCV
+  if (info->frame) {
+    const RvExcFrame* f = static_cast<const RvExcFrame*>(info->frame);
+    c.pc = f->mepc;
+    c.ra = f->ra;
+    c.sp = f->sp;
+    c.cause = f->mcause;
+    c.value = f->mtval;
+  }
+#endif
+  c.log_len = 0;
+  if (g_ring && g_cap) {
+    const size_t have = g_wrapped ? g_cap : g_head;
+    const size_t n = std::min(have, kCrashLog);
+    size_t from = (g_head + g_cap - n) % g_cap;
+    for (size_t i = 0; i < n; ++i) c.log[i] = g_ring[(from + i) % g_cap];
+    c.log_len = n;
+  }
+  c.magic = kCrashMagic;
+  __real_esp_panic_handler(info);
+}

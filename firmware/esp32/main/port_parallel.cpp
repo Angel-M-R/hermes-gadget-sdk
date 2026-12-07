@@ -12,6 +12,24 @@
 // examples/factory at ec889e789b3cf093412689a143f7f37b42b56af7 (MIT).
 // Copyright (c) 2022 Xinyuan-LilyGO. See LICENSES/LilyGO-MIT.txt and NOTICE.
 #include "port.hpp"  // first: pulls in FreeRTOS.h ahead of task.h/queue.h
+
+#include "soc/soc_caps.h"
+
+#if !SOC_LCD_I80_SUPPORTED
+// Chips without an I80 LCD bus: no parallel display, so a board that asks for
+// one runs headless and says why.
+namespace hgp {
+bool ParallelDisplay::begin(const LcdConfig& cfg, int) {
+  cfg_ = cfg;
+  ESP_LOGE("hg.i80", "parallel panels need a chip with an I80 LCD bus (ESP32-S3)");
+  return false;
+}
+hg::DisplayInfo ParallelDisplay::info() const { return {}; }
+void ParallelDisplay::flush(uint16_t, uint16_t) {}
+void ParallelDisplay::set_backlight(uint8_t) {}
+bool ParallelDisplay::on_trans_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void*) { return false; }
+}  // namespace hgp
+#else
 #include "scope_exit.hpp"
 
 #include <algorithm>
@@ -216,3 +234,4 @@ void ParallelDisplay::set_backlight(uint8_t percent) {
 }
 
 }  // namespace hgp
+#endif  // SOC_LCD_I80_SUPPORTED

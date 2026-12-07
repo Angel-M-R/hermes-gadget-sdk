@@ -8,5 +8,12 @@ dependencies:
   espressif/esp_lcd_touch_tt21100: "^1"
   espressif/esp_lcd_touch_gt911: "^1"
   espressif/esp_lcd_touch_ft5x06: "^1"
-  espressif/esp_lcd_st7701: "1.1.0"
-  espressif/esp_lcd_panel_io_additions: "1.0.1"
+  # RGB panels (CrowPanel 2.1): the ESP32-S3's RGB LCD peripheral only.
+  espressif/esp_lcd_st7701:
+    version: "1.1.0"
+    rules:
+      - if: "target in [esp32s3]"
+  espressif/esp_lcd_panel_io_additions:
+    version: "1.0.1"
+    rules:
+      - if: "target in [esp32s3]"

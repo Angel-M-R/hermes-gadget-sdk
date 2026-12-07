@@ -53,7 +53,9 @@ struct RgbPanelConfig {
   RgbTimings timings{};   // panel scanout timings (per-datasheet)
 };
 
-enum class LcdController { St7789, Box3, CoreS3, St77916 };
+// St7789P3: an ST7789 that needs its panel vendor's porch, power and gamma
+// registers after the standard initialization (FoloToy AI Passport).
+enum class LcdController { St7789, Box3, CoreS3, St77916, St7789P3 };
 
 struct LcdConfig {
   bool enabled = false;
@@ -70,6 +72,11 @@ struct LcdConfig {
   bool bgr = false;  // the panel's color filter is BGR (SpiDisplay)
   int d1 = -1, d2 = -1, d3 = -1;  // QSPI data0 uses mosi
   bool round = false;
+  uint8_t corner_radius = 0;  // rounded glass corners (hg::DisplayInfo::corner_radius)
+  // SpiDisplay: the UI draws at width/scale x height/scale and each pixel is
+  // sent as a scale x scale block. Boards without PSRAM use 2 to keep the
+  // framebuffer in internal RAM; text then reads at twice the size.
+  uint8_t pixel_scale = 1;
 };
 
 struct I2sMicConfig {
@@ -165,6 +172,26 @@ struct ButtonConfig {
   int talk = -1, cancel = -1, up = -1, down = -1;  // active-low GPIOs, -1 = absent
 };
 
+// Keys that share one ADC pin through a resistor ladder: each key pulls the pin
+// to its own voltage, and the released pin sits near the supply. Only one key
+// can be told apart at a time. Windows are listed from the lowest voltage up;
+// a key's window runs from the previous key's `max_mv` to its own.
+struct AdcKeysConfig {
+  enum Role : uint8_t { Talk, Cancel, Up, Down };
+  struct Key {
+    uint16_t max_mv = 0;
+    Role role = Talk;
+  };
+  int gpio = -1;  // an ADC1 pin; -1 = absent
+  Key keys[4] = {};
+  uint8_t count = 0;
+  uint16_t released_min_mv = 0;  // at or above this, no key is pressed
+  // A new key must hold steady this long to count as pressed; once a key is
+  // held, any other reading must hold this long before it changes. Contacts
+  // that bounce sweep through the other keys' windows on their way up.
+  uint16_t confirm_ms = 40, hold_ms = 120;
+};
+
 // A quadrature rotary encoder on two GPIOs. Each detent is an Up or Down press.
 struct EncoderConfig {
   int a = -1, b = -1;  // -1 = absent
@@ -207,6 +234,11 @@ struct BoardConfig {
   hg::Curve battery_curve, battery_charge_curve;
   bool cores3 = false;
   LatchPowerConfig latch_power;
+  AdcKeysConfig adc_keys;
+  // A CellWise CW2017 fuel gauge on the I2C bus, and the 80-byte battery profile
+  // it must hold for its state of charge to be right (written when it differs).
+  bool cw2017 = false;
+  const uint8_t* cw2017_profile = nullptr;
   int status_led = -1;
   const char* talk_label = "TALK";
   const char* cancel_label = "CANCEL";

@@ -7,8 +7,11 @@
 :root{color-scheme:dark;font:16px/1.5 system-ui,sans-serif;background:#101318;color:#eef1f4}
 body{max-width:30rem;margin:3rem auto;padding:0 1.25rem}h1{font-size:2rem;line-height:1.15}
 p{color:#bac3cc}label{display:block;margin-top:1.2rem;font-weight:600}
-input,button{box-sizing:border-box;width:100%;padding:.8rem;border-radius:.6rem;font:inherit}
-input{background:#1b222b;color:inherit;border:1px solid #596574;margin:.35rem 0}
+input,select,button{box-sizing:border-box;width:100%;padding:.8rem;border-radius:.6rem;font:inherit}
+input,select{background:#1b222b;color:inherit;border:1px solid #596574;margin:.35rem 0}
+.row{display:flex;gap:.5rem;align-items:center}.row select{flex:1}
+.row button{width:auto;margin:0;padding:.8rem 1rem;background:#1b222b;color:inherit;border:1px solid #596574;font-weight:600}
+[hidden]{display:none!important}
 button{margin-top:1.4rem;background:#aadcc5;color:#10291d;border:0;font-weight:700;cursor:pointer}
 button:disabled{opacity:.55;cursor:wait}small{display:block;color:#bac3cc}
 :focus-visible{outline:3px solid #aadcc5;outline-offset:3px}#status{min-height:3rem}
@@ -18,9 +21,12 @@ button:disabled{opacity:.55;cursor:wait}small{display:block;color:#bac3cc}
 <h1>Connect to your Wi-Fi</h1>
 <p>Use a 2.4 GHz network. Your gadget saves these settings after it connects. Keep this page open while it checks.</p>
 <form id="setup">
-<label for="ssid">Wi-Fi network name</label><input id="ssid" required maxlength="32" autocomplete="off">
-<label for="password">Wi-Fi password</label><input id="password" type="password" maxlength="64" autocomplete="new-password">
-<small>Leave empty for an open network. Saved passwords are never shown here.</small>
+<label for="network">Wi-Fi network</label>
+<div class="row"><select id="network"><option value="">Searching for networks...</option></select>
+<button type="button" id="rescan">Scan again</button></div>
+<div id="manual" hidden><label for="ssid">Wi-Fi network name</label><input id="ssid" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<label for="password">Wi-Fi password</label><input id="password" type="text" maxlength="64" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+<small>Leave empty for an open network. The password shows as you type so you can check it. Saved passwords are never shown here.</small>
 <label for="server">Hermes gateway address</label><input id="server" required maxlength="200" placeholder="ws://192.168.1.20:8765/gadget" inputmode="url" autocomplete="off">
 <small>Use the address shown by the Hermes gadget setup command.</small>
 <button id="connect" disabled>Check connection and save</button>
@@ -35,7 +41,56 @@ const button = document.querySelector('#connect');
 const ssid = document.querySelector('#ssid');
 const password = document.querySelector('#password');
 const server = document.querySelector('#server');
+const network = document.querySelector('#network');
+const manual = document.querySelector('#manual');
+const rescan = document.querySelector('#rescan');
+const OTHER = '\u0000other';
 let nonce = '', waiting = false;
+function bars(rssi) { return rssi >= -55 ? '\u2582\u2584\u2586\u2588' : rssi >= -66 ? '\u2582\u2584\u2586' : rssi >= -77 ? '\u2582\u2584' : '\u2582'; }
+function showManual(show) { manual.hidden = !show; if (show && network.value === OTHER && !ssid.value) ssid.focus(); }
+network.addEventListener('change', () => {
+  if (network.value === OTHER) { ssid.value = ''; showManual(true); }
+  else { ssid.value = network.value; showManual(false); }
+});
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// The gadget scans in the background; while it does, its own network may drop
+// for a moment, so this polls and retries instead of waiting on one request.
+async function scan(refresh = false) {
+  rescan.disabled = true;
+  network.replaceChildren(new Option('Searching for networks...', ''));
+  let list = null, failures = 0, retried = refresh;
+  for (const until = Date.now() + 25000; Date.now() < until;) {
+    try {
+      const response = await fetch('/api/scan' + (refresh ? '?refresh=1' : ''), {cache:'no-store'});
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      refresh = false; failures = 0;
+      if (!Array.isArray(data.networks)) throw new Error();
+      list = data.networks;
+      if (!data.scanning && (data.scanned !== false || list.length)) {
+        if (list.length || retried) break;
+        retried = true; refresh = true; continue;  // an empty first scan: try once more
+      }
+    } catch {
+      if (++failures >= 8) break;
+    }
+    await sleep(1000);
+  }
+  rescan.disabled = false;
+  network.replaceChildren();
+  if (!Array.isArray(list) || !list.length) {
+    network.append(new Option(Array.isArray(list) ? 'No networks found' : 'Could not search for networks', ''));
+    network.append(new Option('Other network...', OTHER));
+    network.value = OTHER; showManual(true); return;
+  }
+  network.append(new Option('Choose a network', ''));
+  for (const n of list) network.append(new Option(`${n.ssid}  ${bars(n.rssi)}${n.open ? '  (open)' : ''}`, n.ssid));
+  network.append(new Option('Other network...', OTHER));
+  const known = list.some(n => n.ssid === ssid.value);
+  network.value = known ? ssid.value : ssid.value ? OTHER : '';
+  showManual(!known && !!ssid.value);
+}
+rescan.addEventListener('click', () => scan(true));
 async function readState(initial = false) {
   try {
     const response = await fetch('/api/setup', {cache:'no-store'});
@@ -61,7 +116,12 @@ async function readState(initial = false) {
   if (waiting) setTimeout(() => readState(), 1500);
 }
 form.addEventListener('submit', async event => {
-  event.preventDefault(); button.disabled = true;
+  event.preventDefault();
+  if (!ssid.value) {
+    status.textContent = manual.hidden ? 'Choose your Wi-Fi network first.' : 'Enter the Wi-Fi network name.';
+    (manual.hidden ? network : ssid).focus(); return;
+  }
+  button.disabled = true;
   try {
     const response = await fetch('/api/setup', {method:'POST', headers:{'Content-Type':'application/json'},
       body:JSON.stringify({ssid:ssid.value,password:password.value,server:server.value,nonce})});
@@ -70,6 +130,6 @@ form.addEventListener('submit', async event => {
     password.value = ''; waiting = true; await readState();
   } catch { status.textContent = 'Connection interrupted. Rejoin the gadget network and reload this page.'; button.disabled = false; }
 });
-readState(true);
+readState(true).then(() => scan());
 </script>
 </html>

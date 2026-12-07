@@ -26,6 +26,32 @@ constexpr spi_host_device_t kHost = SPI2_HOST;
 constexpr int kBounceRows = 20;
 constexpr ledc_channel_t kBlChannel = LEDC_CHANNEL_0;
 
+// The FoloToy AI Passport's ST7789P3: porch, power and gamma registers from the
+// panel vendor's reference init, as FoloToy's board support package (MIT) sends
+// them after the standard initialization. Sleep out, pixel format, inversion,
+// memory access and display on stay with esp_lcd.
+struct VendorCommand {
+  uint8_t cmd;
+  uint8_t data[14];
+  uint8_t len;
+  uint8_t delay_ms;
+};
+constexpr VendorCommand kSt7789P3Init[] = {
+    {0xB2, {0x05, 0x05, 0x00, 0x33, 0x33}, 5, 0},  // porch control
+    {0xB7, {0x35}, 1, 0},                          // gate control
+    {0xBB, {0x21}, 1, 0},                          // VCOM
+    {0xC0, {0x2C}, 1, 0},                          // LCM control
+    {0xC2, {0x01}, 1, 0},                          // VDV and VRH enable
+    {0xC3, {0x0B}, 1, 0},                          // VRH
+    {0xC4, {0x20}, 1, 0},                          // VDV
+    {0xC6, {0x0F}, 1, 0},                          // 60 Hz, dot inversion
+    {0xD0, {0xA7, 0xA1}, 2, 0},                    // power control 1 (the reference sends it twice)
+    {0xD0, {0xA4, 0xA1}, 2, 0},
+    {0xD6, {0xA1}, 1, 0},
+    {0xE0, {0xD0, 0x04, 0x08, 0x0A, 0x09, 0x05, 0x2D, 0x43, 0x49, 0x09, 0x16, 0x15, 0x26, 0x2B}, 14, 0},
+    {0xE1, {0xD0, 0x03, 0x09, 0x0A, 0x0A, 0x06, 0x2E, 0x44, 0x40, 0x3A, 0x15, 0x15, 0x26, 0x2A}, 14, 10},
+};
+
 }  // namespace
 
 bool SpiDisplay::on_trans_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void* ctx) {
@@ -60,7 +86,7 @@ bool SpiDisplay::begin(const LcdConfig& cfg, i2c_master_bus_handle_t i2c_bus) {
       ili9341 = true;
     }
   }
-  controller_name_ = qspi ? "st77916" : ili9341 ? "ili9342" : "st7789";
+  controller_name_ = qspi ? "st77916" : ili9341 ? "ili9342" : cfg.controller == LcdController::St7789P3 ? "st7789p3" : "st7789";
   if (cfg.controller == LcdController::CoreS3) {
     if (!i2c_bus) return false;
     i2c_device_config_t device = {};
@@ -88,12 +114,14 @@ bool SpiDisplay::begin(const LcdConfig& cfg, i2c_master_bus_handle_t i2c_bus) {
     cores3_e = version == 0x12;
     controller_name_ = cores3_e ? "ili9342e" : "ili9342c";
   }
-  const size_t px = static_cast<size_t>(cfg.width) * cfg.height;
+  const int scale = std::max<int>(1, cfg.pixel_scale);
+  const int fb_w = cfg.width / scale, fb_h = cfg.height / scale;
+  const size_t px = static_cast<size_t>(fb_w) * fb_h;
   fb_ = static_cast<uint16_t*>(heap_caps_malloc(px * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!fb_) fb_ = static_cast<uint16_t*>(heap_caps_malloc(px * 2, MALLOC_CAP_8BIT));
   bounce_ = static_cast<uint16_t*>(heap_caps_malloc(static_cast<size_t>(cfg.width) * kBounceRows * 2, MALLOC_CAP_DMA));
   if (!fb_ || !bounce_) {
-    ESP_LOGE(TAG, "not enough memory for a %ux%u framebuffer", cfg.width, cfg.height);
+    ESP_LOGE(TAG, "not enough memory for a %dx%d framebuffer", fb_w, fb_h);
     return false;
   }
   std::memset(fb_, 0, px * 2);
@@ -102,12 +130,25 @@ bool SpiDisplay::begin(const LcdConfig& cfg, i2c_master_bus_handle_t i2c_bus) {
   // A band takes about 2.6 ms on a 320-px panel at 40 MHz. Allow ten times the
   // band at the configured clock, and never less than 100 ms.
   const uint32_t band_ms = static_cast<uint32_t>(cfg.width) * kBounceRows * 16 / (std::max(1, cfg.spi_mhz) * 1000u) + 1;
+  // Bands count framebuffer rows; each becomes `scale` panel rows of
+  // `scale`-wide pixels in the bounce buffer.
   bands_.emplace(
-      cfg.height, kBounceRows, std::max<uint32_t>(100, 10 * band_ms),
-      [this](int y, int rows) {
+      fb_h, kBounceRows / scale, std::max<uint32_t>(100, 10 * band_ms),
+      [this, scale, fb_w](int y, int rows) {
         const int w = cfg_.width;
-        std::memcpy(bounce_, fb_ + static_cast<size_t>(y) * w, static_cast<size_t>(rows) * w * 2);
-        return esp_lcd_panel_draw_bitmap(panel_, 0, y, w, y + rows, bounce_) == ESP_OK;
+        if (scale == 1) {
+          std::memcpy(bounce_, fb_ + static_cast<size_t>(y) * w, static_cast<size_t>(rows) * w * 2);
+        } else {
+          uint16_t* out = bounce_;
+          for (int r = 0; r < rows; ++r) {
+            const uint16_t* src = fb_ + static_cast<size_t>(y + r) * fb_w;
+            uint16_t* line = out;
+            for (int x = 0; x < fb_w; ++x)
+              for (int k = 0; k < scale; ++k) *out++ = src[x];
+            for (int k = 1; k < scale; ++k, out += w) std::memcpy(out, line, static_cast<size_t>(w) * 2);
+          }
+        }
+        return esp_lcd_panel_draw_bitmap(panel_, 0, y * scale, w, (y + rows) * scale, bounce_) == ESP_OK;
       },
       [this](uint32_t ms) { return xSemaphoreTake(done_, pdMS_TO_TICKS(ms)) == pdTRUE; });
 
@@ -189,6 +230,12 @@ bool SpiDisplay::begin(const LcdConfig& cfg, i2c_master_bus_handle_t i2c_bus) {
   }
   if (!esp_ok(esp_lcd_panel_reset(panel_), TAG, "esp_lcd_panel_reset")) return false;
   if (!esp_ok(esp_lcd_panel_init(panel_), TAG, "esp_lcd_panel_init")) return false;
+  if (cfg.controller == LcdController::St7789P3) {
+    for (const auto& c : kSt7789P3Init) {
+      if (!esp_ok(esp_lcd_panel_io_tx_param(io_, c.cmd, c.data, c.len), TAG, "ST7789P3 vendor init")) return false;
+      if (c.delay_ms) vTaskDelay(pdMS_TO_TICKS(c.delay_ms));
+    }
+  }
   if (!esp_ok(esp_lcd_panel_invert_color(panel_, cfg.invert), TAG, "esp_lcd_panel_invert_color")) return false;
   if (!esp_ok(esp_lcd_panel_swap_xy(panel_, cfg.swap_xy), TAG, "esp_lcd_panel_swap_xy")) return false;
   if (!esp_ok(esp_lcd_panel_mirror(panel_, cfg.mirror_x, cfg.mirror_y), TAG, "esp_lcd_panel_mirror")) return false;
@@ -221,11 +268,14 @@ bool SpiDisplay::begin(const LcdConfig& cfg, i2c_master_bus_handle_t i2c_bus) {
 
 hg::DisplayInfo SpiDisplay::info() const {
   hg::DisplayInfo di;
-  di.width = cfg_.width;
-  di.height = cfg_.height;
+  const int scale = std::max<int>(1, cfg_.pixel_scale);
+  di.width = cfg_.width / scale;
+  di.height = cfg_.height / scale;
   di.swap_bytes = true;  // the panel wants big-endian RGB565
   di.has_backlight = cfg_.backlight >= 0 || static_cast<bool>(board_backlight);
   di.round = cfg_.round;
+  di.corner_radius = cfg_.corner_radius / scale;
+  di.pixel_scale = static_cast<uint8_t>(scale);
   return di;
 }
 

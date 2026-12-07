@@ -8,6 +8,14 @@ menu "Hermes Gadget"
             `hermes-gadget face --out firmware/core/faces/<name>.cpp`.
             Empty builds the shipped mascot. See docs/faces.md.
 
+    config HG_BRAND_NAME
+        string "Assistant name on screen"
+        default "Hermes"
+        help
+            Replaces "Hermes" in what the display shows, for a device that
+            presents the assistant under another name. The protocol and the
+            server it connects to do not change.
+
     menu "Defaults (overridable from the serial console)"
         config HG_DEFAULT_NAME
             string "Device name"
@@ -59,6 +67,8 @@ menu "Hermes Gadget"
             bool "Elecrow CrowPanel 2.1-inch HMI (480x480 RGB, rotary, touch)"
         config HG_BOARD_CROWPANEL_50
             bool "Elecrow CrowPanel 5.0-inch HMI (800x480 RGB ILI6122, GT911 touch)"
+        config HG_BOARD_FOLOTOY_PASSPORT
+            bool "FoloToy AI Passport (ESP32-C3, ST7789P3 240x320, ES8311, three ADC keys)"
         config HG_BOARD_CUSTOM
             bool "Custom pins (configure below)"
     endchoice

@@ -1,0 +1,10 @@
+# FoloToy AI Passport: 8 MB flash, two app slots for over-the-air updates. Each
+# is 3.9 MB, room for the 12x12 Chinese font. Flashing this table replaces the
+# factory firmware (FoloToy's Lobster GO); back up the flash first
+# (docs/hardware.md#folotoy-ai-passport).
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x6000
+otadata,  data, ota,     0xf000,   0x2000
+phy_init, data, phy,     0x11000,  0x1000
+ota_0,    app,  ota_0,   0x20000,  0x3f0000
+ota_1,    app,  ota_1,   0x410000, 0x3f0000

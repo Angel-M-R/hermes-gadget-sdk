@@ -17,7 +17,9 @@
 #include "freertos/FreeRTOS.h"  // must precede every other FreeRTOS header
 
 #include "board.hpp"
+#include "adc_keys.hpp"
 #include "axp2101.hpp"
+#include "cw2017.hpp"
 #include "band_flush.hpp"
 #include "cores3.hpp"
 #include "quadrature.hpp"
@@ -32,7 +34,10 @@
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_lcd_panel_io.h"
+#include "soc/soc_caps.h"
+#if SOC_LCD_RGB_SUPPORTED
 #include "esp_lcd_panel_rgb.h"
+#endif
 #include "esp_lcd_io_i80.h"
 #include "esp_lcd_types.h"
 #include "esp_lcd_touch.h"
@@ -161,7 +166,9 @@ class RgbDisplay final : public hg::Display {
   }
 
  private:
+#if SOC_LCD_RGB_SUPPORTED
   static bool on_color_done(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_panel_event_data_t* edata, void* ctx);
+#endif
   LcdConfig cfg_{};
   esp_lcd_panel_io_handle_t io_ = nullptr;
   esp_lcd_panel_handle_t panel_ = nullptr;
@@ -460,6 +467,44 @@ class Buttons {
   Button buttons_[4];
 };
 
+// Keys on one ADC pin through a resistor ladder (BoardConfig::adc_keys). Only
+// one key is seen at a time, so the core's TALK+CANCEL chord can't be pressed:
+// UP and DOWN act on release, holding DOWN is CANCEL and holding UP opens the
+// settings. TALK passes straight through for hold-to-talk. A key already held
+// when the gadget starts is ignored until it is let go.
+class AdcButtons {
+ public:
+  bool begin(const AdcKeysConfig& cfg);
+  void poll(hg::App& app, uint32_t now_ms);  // call every ~10 ms from the app task
+
+ private:
+  int read_mv();
+  void pressed(hg::App& app, AdcKeysConfig::Role role, uint32_t now_ms);
+  void released(hg::App& app, AdcKeysConfig::Role role);
+  AdcKeysConfig cfg_{};
+  adc_oneshot_unit_handle_t adc_ = nullptr;
+  adc_cali_handle_t calibration_ = nullptr;
+  adc_channel_t channel_ = ADC_CHANNEL_0;
+  std::optional<hg::AdcKeys> keys_;
+  bool armed_ = false;
+  int held_ = -1;
+  uint32_t down_at_ = 0;
+  bool long_fired_ = false;
+};
+
+// A CellWise CW2017 fuel gauge (BoardConfig::cw2017).
+class Cw2017Power final : public hg::Power {
+ public:
+  bool begin(i2c_master_bus_handle_t bus, const uint8_t* profile);
+  std::optional<hg::PowerStatus> read() override { return chip_->read(); }
+  bool can_power_off() const override { return false; }
+  bool power_off() override { return false; }
+
+ private:
+  i2c_master_dev_handle_t dev_ = nullptr;
+  std::unique_ptr<hg::Cw2017> chip_;
+};
+
 // Over-the-air updates into the other app slot of partitions.csv. A new image
 // boots on probation: it must reach Hermes (hg::App confirms it on `welcome`)
 // within kConfirmWindowUs, or this rolls back to the previous one; a crash
@@ -496,6 +541,14 @@ class EspUpdater final : public hg::Updater {
   void* rollback_timer_ = nullptr;           // esp_timer_handle_t
 };
 
+// Background scans for nearby networks. begin() starts one (false when the
+// radio is busy); json() is {"scanning","scanned","networks":[{"ssid","rssi",
+// "open"}]} from the last finished scan, strongest first, one entry per name.
+bool wifi_scan_begin();
+void wifi_scan_done();  // from the WIFI_EVENT_SCAN_DONE handler
+std::string wifi_scan_json();
+bool wifi_scanning();
+
 class Wifi {
  public:
   void begin(NvsStorage& storage);
@@ -527,6 +580,12 @@ class Wifi {
   uint32_t power_checked_at_ = 0;
   bool battery_ = false;
   esp_pm_lock_handle_t attempt_lock_ = nullptr;  // light sleep would stall an attempt
+  // Modem sleep holds every incoming packet, ACKs included, until the next
+  // beacon (100-300 ms). On a slow link that stalls TLS and the audio upload,
+  // so the radio stays awake while a conversation or connection is under way.
+  void keep_awake_while_busy(hg::App& app, uint32_t now);
+  bool awake_ = false;
+  uint32_t awake_until_ = 0;
   bool attempt_held_ = false;
   void hold_while_attempting();
   hg::WifiCredentials candidate_{};
@@ -561,6 +620,12 @@ void log_boot_summary();
 void report(hg::json::Value& r);
 // The log copy, oldest line first (hg::App::recent_log).
 std::string recent_log();
+// After a panic, watchdog or brownout restart: why, where (the panic handler's
+// registers, for addr2line) and the last log lines. Once per boot; nothing
+// after a normal start.
+std::optional<hg::json::Value> take_crash_report();
+// Logs the previous boot's crash, if it left a record.
+void log_crash_report();
 }  // namespace diag
 
 }  // namespace hgp
