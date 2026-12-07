@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_pm.h"
 #include "esp_psram.h"
+#include "esp_wifi.h"
 #include "hg/touch.hpp"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
@@ -32,6 +33,8 @@ hgp::CodecAudio g_codec;
 hgp::CodecMic g_codec_mic;
 hgp::CodecSpeaker g_codec_speaker;
 hgp::Buttons g_buttons;
+hgp::AdcButtons g_adc_buttons;
+hgp::Cw2017Power g_cw2017;
 hgp::TouchInput g_touch;
 hgp::Wifi g_wifi;
 hgp::EspUpdater g_updater;
@@ -213,6 +216,11 @@ extern "C" void app_main(void) {
   }
   if (board.mic.enabled && g_mic.begin(board.mic)) hal.mic = &g_mic;
   if (board.speaker.enabled && g_speaker.begin(board.speaker)) hal.speaker = &g_speaker;
+  if (board.cw2017 && g_cw2017.begin(i2c_bus, board.cw2017_profile)) {
+    hal.power = &g_cw2017;
+    // The CW2017 can't see USB, so the board counts as on battery: Wi-Fi retries back off.
+    g_wifi.on_battery = [] { return true; };
+  }
   if (board.axp2101 && g_power.begin(i2c_bus)) {
     hal.power = &g_power;
     if (board.axp_power_key) g_power.use_power_key();
@@ -227,6 +235,7 @@ extern "C" void app_main(void) {
     if (g_codec_speaker.begin(g_codec.out(), board.codec.stereo32, board.codec.speaker_pa ? board.codec.pa : -1)) hal.speaker = &g_codec_speaker;
   }
   g_buttons.begin(board.buttons);
+  const bool adc_keys = g_adc_buttons.begin(board.adc_keys);
   const bool touch = peripherals_ready && (board.touch.enabled || board.pwr_key.enabled || board.encoder.a >= 0) &&
                      g_touch.begin(board.touch, board.pwr_key, board.encoder, i2c_bus);
 
@@ -246,15 +255,25 @@ extern "C" void app_main(void) {
   parts.i2c = i2c_bus;
   hgp::diag::set_parts(parts);
   hgp::diag::log_boot_summary();
+  hgp::diag::log_crash_report();
 
   hg::DeviceProfile profile;
   profile.board = board.name;
   profile.firmware = version;
   profile.default_name = CONFIG_HG_DEFAULT_NAME;
+  profile.extra_commands = {"wifi-scan"};  // port_console.cpp
+  profile.brand = CONFIG_HG_BRAND_NAME;
   profile.default_server_url = CONFIG_HG_DEFAULT_SERVER_URL;
   profile.default_access_token = CONFIG_HG_DEFAULT_ACCESS_TOKEN;
-  profile.has_cancel_button = board.buttons.cancel >= 0 || touch;
-  profile.has_scroll_buttons = (board.buttons.up >= 0 && board.buttons.down >= 0) || board.encoder.a >= 0;
+  bool adc_up = false, adc_down = false;
+  for (int i = 0; adc_keys && i < board.adc_keys.count; ++i) {
+    adc_up |= board.adc_keys.keys[i].role == hgp::AdcKeysConfig::Up;
+    adc_down |= board.adc_keys.keys[i].role == hgp::AdcKeysConfig::Down;
+  }
+  // Holding DOWN is CANCEL on a resistor ladder (AdcButtons).
+  profile.has_cancel_button = board.buttons.cancel >= 0 || touch || adc_down;
+  profile.has_scroll_buttons = (board.buttons.up >= 0 && board.buttons.down >= 0) || board.encoder.a >= 0 ||
+                               (adc_up && adc_down);
   profile.talk_label = board.talk_label;
   profile.cancel_label = board.cancel_label;
   profile.talk_release_grace_ms = board.talk_release_grace_ms;
@@ -266,6 +285,12 @@ extern "C" void app_main(void) {
   }
   if (hal.mic == &g_codec_mic) profile.mic_rate = hgp::CodecAudio::kRate;
   if (hal.speaker == &g_codec_speaker) profile.speaker_rate = hgp::CodecAudio::kRate;
+#if CONFIG_HG_BOARD_FOLOTOY_PASSPORT
+  // No PSRAM and often a slow, distant link: send speech at 8 kHz (16 KB/s), so
+  // the upload keeps up with the microphone.
+  profile.mic_upload_rate = 8000;
+#endif
+#if CONFIG_SPIRAM
   if (hal.mic && esp_psram_is_initialized()) {
     profile.recording_alloc = [](size_t bytes) -> void* {
       constexpr uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
@@ -273,6 +298,7 @@ extern "C" void app_main(void) {
       return heap_caps_malloc(bytes, caps);
     };
   }
+#endif  // without PSRAM, a recording streams straight to Hermes
 
   static hg::App app(hal, profile);
   static hg::TouchGestures gestures(app);
@@ -287,12 +313,18 @@ extern "C" void app_main(void) {
   app.on_wifi_setup_close = [] { g_wifi.stop_setup(); };
   app.on_wifi_setup_ap = [] { return g_wifi.setup_ap(); };
   app.on_network_retry = [] { g_wifi.retry_now(); };
+  app.wifi_rssi = []() -> std::optional<int> {
+    wifi_ap_record_t ap = {};
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return std::nullopt;
+    return ap.rssi;
+  };
   app.on_diag = [](hg::json::Value& report) {
     hgp::diag::report(report);
     report.set("ota", g_updater.describe());
     if (const auto ma = g_power.charge_current_ma()) report.set("charge_current_ma", static_cast<unsigned>(*ma));
   };
   app.recent_log = &hgp::diag::recent_log;
+  app.crash_report = hgp::diag::take_crash_report();
   app.begin();
   hgp::console::begin();
 
@@ -310,6 +342,7 @@ extern "C" void app_main(void) {
     // A loss whose WsClosed event was dropped; harmless if it was delivered too.
     if (g_transport.take_lost()) app.on_transport_closed("disconnected");
     g_buttons.poll(app);
+    g_adc_buttons.poll(app, g_system.now_ms());
     g_wifi.tick(app, g_system.now_ms());
     if (g_gestures) g_gestures->tick(g_system.now_ms());
     app.tick();

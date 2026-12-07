@@ -447,6 +447,45 @@ This port is written from Elecrow's published factory example ([CrowPanel 5.0 re
 
 Panel timings (15 MHz PCLK, 8/4/43 and 8/4/12 porches, `pclk_active_neg`) and the pin map follow the factory `crowpanel-esp32-5.0-3.0` Arduino example at commit `fd959ac`; see [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.md). A boot smoke check passed on a real board: the panel initialization log, the GT911's ID, Wi-Fi and pairing. Rendering, colours, brightness and touch coordinates are not yet verified; see the [hardware validation table](hardware-validation.md).
 
+## FoloToy AI Passport
+
+Board option `folotoy-ai-passport`, for FoloToy's AI Passport card: an ESP32-C3 (single core, 400 KB SRAM, no PSRAM) with 8 MB flash, a 240×320 ST7789P3 panel with rounded corners, one ES8311 codec for the speaker and the analog microphone, three keys on one ADC pin and a CW2017 fuel gauge. This port is experimental.
+
+**Installing it replaces the factory firmware.** The card ships with FoloToy's own firmware (Lobster GO), its settings and its device identity (`cardid`) in flash. This profile uses the whole 8 MB for itself: two 3.9 MB app slots for over-the-air updates, with room for the 12×12 Chinese font ([partitions.csv](../firmware/esp32/boards/folotoy-ai-passport/partitions.csv)). To keep the option of going back, save the whole flash before the first install; writing that file back at `0x0` restores the card as it was when you saved it:
+
+```bash
+esptool --port /dev/cu.usbmodem101 read-flash 0 0x800000 passport-backup.bin
+```
+
+| Part | Chip | Connection |
+|---|---|---|
+| Display | ST7789P3, SPI | MOSI 9, SCLK 8, CS 1, DC 20, reset tied high (software reset); 80 MHz, inverted; backlight GPIO 21; drawn at 120×160 and doubled, since a full framebuffer doesn't fit without PSRAM |
+| Speaker DAC + microphone ADC | ES8311 | I2C 0x18 on SDA 10, SCL 7; I2S MCLK 6, BCLK 5, WS 3, DOUT 2, DIN 4; amplifier always on |
+| Fuel gauge | CW2017 | I2C 0x63 on the same bus; the battery profile from FoloToy's board support package is written when the gauge holds a different one |
+| Keys | | UP, DOWN and OK on GPIO 0 (ADC1 channel 0) through a resistor ladder: UP ~0 mV, DOWN ~300 mV, OK ~595 mV, released ~3.3 V |
+
+Only one key can be read at a time on the ladder, so the keys work differently from two-button boards: hold **OK** to talk, press **UP** or **DOWN** to scroll, hold **DOWN** to cancel and hold **UP** to open the settings. Microphone audio goes up at 8 kHz to keep up on slow links, and the board asks Hermes for IMA ADPCM speech, a quarter of the PCM size (see [protocol](protocol.md)).
+
+**Build and flash it** with PlatformIO, or from the browser installer once a release includes it:
+
+```bash
+cd firmware/esp32
+pio run -e folotoy-ai-passport -t upload -t monitor
+```
+
+The USB-C port is the C3's own USB Serial/JTAG, used for flashing and the serial console. Opening that port from macOS resets the card, which also clears the record of a previous crash; read the crash event in Hermes's log first (step 6 below).
+
+### First flash: what to check
+
+1. **Boot log:** the `hg.diag` parts line names the ST7789P3 display and the ES8311 microphone and speaker, and the battery reads from the CW2017.
+2. **Screen:** text and the face are upright, the corners are not clipped and colours are right; a reply with Chinese characters draws them, not `?`.
+3. **Keys:** each key does what it should, with no stray presses as a key is released.
+4. **Microphone and speaker:** hold OK and speak; Hermes's transcript is right and the spoken reply plays without gaps.
+5. **Battery:** the percentage follows the charge. The CW2017 reports no charging state, so the card shows no charging icon.
+6. **Crash report:** after a crash, Hermes's log shows `event from <device>: crash {...}` once the card is back online.
+
+The pins, the ST7789P3 start-up registers and the CW2017 battery profile follow FoloToy's [ai-passport](https://github.com/FoloToy/ai-passport/tree/c1edee11d69904eb9ff5040f368ad4980f40eeb5) board support package; see [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.md).
+
 ## Build and flash
 
 **No toolchain needed:** the [browser installer](https://adolanium.github.io/hermes-gadget-sdk/) flashes each release's prebuilt firmware from Chrome or Edge, then sets up Wi-Fi and pairing. The release files are also on the [releases page](https://github.com/Adolanium/hermes-gadget-sdk/releases), for `esptool.py write_flash 0x0 hermes-gadget-<board>-<version>.bin`, which also erases the board's settings.
@@ -523,6 +562,7 @@ gadget> status
 | `new-session` | Start a fresh conversation (same as holding CANCEL for 2 s) |
 | `settings` / `settings close` | Open or close the local settings and hardware checks |
 | `wifi-setup` / `wifi-setup close` | Start or cancel phone setup; the start response includes temporary network credentials |
+| `wifi-scan` | List nearby Wi-Fi networks as `@networks {...}`, strongest first, as the phone setup page shows them |
 | `yes` / `no` | Answer the question on screen |
 | `reconnect` | Drop and re-open the Hermes connection |
 | `forget-key` | New device identity on next boot (re-enrollment and re-pairing) |

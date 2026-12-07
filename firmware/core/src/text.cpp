@@ -31,4 +31,38 @@ std::string_view text_prefix(std::string_view text, size_t characters) {
   while (characters-- && offset < text.size()) next_character(text, offset);
   return text.substr(0, offset);
 }
+
+int character_columns(uint32_t cp) {
+  const bool wide = (cp >= 0x2E80 && cp <= 0x303E) || (cp >= 0x3040 && cp <= 0x9FFF) ||
+                    (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+                    (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF01 && cp <= 0xFF60) ||
+                    (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x20000 && cp <= 0x3FFFD);
+  return wide ? 2 : 1;
+}
+
+size_t text_columns(std::string_view text) {
+  size_t offset = 0, columns = 0;
+  while (offset < text.size()) columns += static_cast<size_t>(character_columns(next_character(text, offset)));
+  return columns;
+}
+
+std::string_view text_prefix_columns(std::string_view text, size_t columns) {
+  size_t offset = 0, used = 0;
+  while (offset < text.size()) {
+    size_t next = offset;
+    const auto width = static_cast<size_t>(character_columns(next_character(text, next)));
+    if (used + width > columns) break;
+    used += width;
+    offset = next;
+  }
+  return text.substr(0, offset);
+}
+
+bool has_wide(std::string_view text) {
+  size_t offset = 0;
+  while (offset < text.size()) {
+    if (character_columns(next_character(text, offset)) > 1) return true;
+  }
+  return false;
+}
 }  // namespace hg

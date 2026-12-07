@@ -72,6 +72,19 @@ void Wifi::join(const char* ssid, const char* password) {
   hold_while_attempting();
 }
 
+void Wifi::keep_awake_while_busy(hg::App& app, uint32_t now) {
+  using hg::Screen;
+  const Screen screen = app.screen();
+  const bool busy = screen == Screen::Connecting || screen == Screen::Pairing || screen == Screen::Listening ||
+                    screen == Screen::Thinking || screen == Screen::Responding || screen == Screen::Card ||
+                    screen == Screen::Image || screen == Screen::Prompt || screen == Screen::Updating ||
+                    screen == Screen::Controls;
+  if (busy) awake_until_ = now + 5000;  // a short pause between turns keeps it awake
+  const bool want = busy || static_cast<int32_t>(awake_until_ - now) > 0;
+  if (want == awake_) return;
+  if (esp_wifi_set_ps(want ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM) == ESP_OK) awake_ = want;
+}
+
 void Wifi::reconfigure() {
   joining_ = false;
   candidate_ = {};
@@ -139,10 +152,14 @@ void Wifi::tick(hg::App& app, uint32_t now) {
   }
   if (configured_ && retry_.due(now, battery_) && esp_wifi_connect() != ESP_OK) retry_.start_failed(now);
   hold_while_attempting();
+  keep_awake_while_busy(app, now);
+  wifi_scan_collect();
 }
 
 void Wifi::on_event(void*, const char* base, int32_t id, void* data) {
-  if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+  if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+    wifi_scan_finished();  // the results are read on the app task (Wifi::tick)
+  } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
     events::post(EventType::WifiStarted);
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     auto* info = static_cast<wifi_event_sta_disconnected_t*>(data);

@@ -37,9 +37,15 @@ struct DeviceProfile {
   std::string board = "unknown";
   std::string firmware = "0.0.0";
   std::string default_name = "Hermes Gadget";
+  // The assistant's name on screen. Another name replaces "Hermes" in what the
+  // display shows; the protocol, the console and the server stay the same.
+  std::string brand = "Hermes";
   std::string default_server_url;
   std::string default_access_token;
   uint32_t mic_rate = 16000;
+  // Rate the recording is sent at: 0 sends it at mic_rate; half of mic_rate
+  // halves the upload (speech recognition needs no more than 8 kHz) for slow links.
+  uint32_t mic_upload_rate = 0;
   uint32_t speaker_rate = 16000;
   bool has_cancel_button = true;
   bool has_scroll_buttons = false;
@@ -51,6 +57,8 @@ struct DeviceProfile {
   // Board-specific settings the console accepts besides the core ones. Changes
   // reach the port through App::on_setting_changed.
   std::vector<std::string> extra_settings;
+  // Console commands the port answers itself, listed by `help` after the core's.
+  std::vector<std::string> extra_commands;
   // A physical key beside the screen, marked by an icon next to it: the edge
   // it sits on ('l' or 'r'; 0 = no icon) and its height as an offset in pixels
   // from the screen's vertical centre.
@@ -150,6 +158,9 @@ class App {
   std::function<WifiSetupAp()> on_wifi_setup_ap;
   // Wake or newly connected external power can shorten the port's Wi-Fi backoff.
   std::function<void()> on_network_retry;
+  // Optional: the joined network's signal in dBm, or nothing while not joined.
+  // When set, the top bar shows Wi-Fi bars beside the battery. Polled every few seconds.
+  std::function<std::optional<int>()> wifi_rssi;
 
   // Serial-console command (provisioning, bench automation). Returns the
   // response; machine-readable lines start with '@'.
@@ -161,6 +172,9 @@ class App {
   std::function<void(json::Value& report)> on_diag;
   // Recent log lines for `diag log`, oldest first. Ports that keep none leave it unset.
   std::function<std::string()> recent_log;
+  // Why the previous boot ended, when it crashed (the port's panic record):
+  // sent to the server once as a "crash" event, the first time this boot is online.
+  std::optional<json::Value> crash_report;
 
   // --- introspection --------------------------------------------------------
   Screen screen() const { return model_.screen; }
@@ -315,6 +329,12 @@ class App {
   uint32_t talk_up_at_ = 0;
   std::optional<PowerStatus> power_status_;
   uint32_t power_read_at_ = 0, activity_at_ = 0, power_key_polled_at_ = 0;
+  int8_t wifi_bars_ = 0;
+  uint32_t wifi_read_at_ = 0;
+  bool wifi_setup_details_ = false;  // the setup screen shows its text instead of the code
+  bool wifi_read_ = false;
+  void wifi_tick();
+  void render_model();
   uint32_t screen_timeout_ms_ = 0;
   // What the battery indicator shows, in the order a tap cycles through.
   enum class BatteryIndicator : uint8_t { Icon, Percentage, Both, Off };
@@ -354,6 +374,14 @@ class App {
   uint8_t mic_stream_ = 0;
   uint16_t mic_seq_ = 0;
   RecordingBuffer recording_;
+  // Halving the microphone's rate for the upload: a [1 2 1] / 4 low-pass, then
+  // every second sample. The filter's history carries across mic blocks.
+  uint32_t upload_rate() const;
+  size_t mic_chunk_samples() const { return upload_rate() / 25; }  // 40 ms per binary frame
+  const int16_t* to_upload_rate(const int16_t* samples, size_t& count);
+  std::vector<int16_t> decimated_;
+  int32_t decim_prev_ = 0, decim_mid_ = 0;
+  bool decim_have_mid_ = false;
   enum class Recording : uint8_t { None, Capturing, Uploading };
   Recording recording_state_ = Recording::None;
   bool recording_started_ = false;
@@ -379,6 +407,7 @@ class App {
   std::vector<uint8_t> frame_buf_;
   std::vector<int16_t> pcm_buf_;
   int in_stream_ = -1;
+  bool in_adpcm_ = false;  // the playing stream's frames are IMA ADPCM blocks
   uint32_t id_counter_ = 0;
 
   // overlays

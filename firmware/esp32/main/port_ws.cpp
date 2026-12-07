@@ -61,7 +61,7 @@ void WsTransport::connect(const std::string& url, const std::string& subprotocol
   cfg.buffer_size = kBufferSize;
   cfg.task_stack = 6144;
   cfg.disable_auto_reconnect = true;  // hg::App owns retry and backoff
-  cfg.network_timeout_ms = 10000;
+  cfg.network_timeout_ms = 20000;  // TLS takes ~6 s on an ESP32-C3, more over a slow, distant link
   cfg.ping_interval_sec = 0;          // the protocol has its own heartbeat
   // Every event names the connection it belongs to: a client still being torn
   // down on the send task must not be mistaken for the current one.
@@ -95,7 +95,7 @@ void WsTransport::close() {
 
 bool WsTransport::enqueue(uint8_t opcode, const void* data, size_t len) {
   if (!client_ || !esp_websocket_client_is_connected(client_)) return false;
-  if (!hg::ws::may_queue_message(uxQueueSpacesAvailable(tx_))) return false;  // the link isn't keeping up
+  if (!hg::ws::may_queue_message(uxQueueSpacesAvailable(tx_), opcode == hg::ws::kBinary)) return false;  // the link isn't keeping up
   auto* copy = static_cast<uint8_t*>(heap_caps_malloc(len ? len : 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!copy) copy = static_cast<uint8_t*>(malloc(len ? len : 1));
   if (!copy) return false;

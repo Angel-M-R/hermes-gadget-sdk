@@ -1,8 +1,15 @@
 #include "port.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
 #include <cstdio>
 
+#include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_random.h"
@@ -15,6 +22,23 @@
 
 namespace hgp {
 namespace {
+
+// The setup page, with "Hermes" swapped for the board's assistant name.
+const char* branded_setup_page() {
+  static const std::string page = [] {
+    std::string out = setup_page;
+    const std::string brand = CONFIG_HG_BRAND_NAME;
+    if (brand.empty() || brand == "Hermes") return out;
+    std::string upper = brand;
+    for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    for (const auto& [from, to] : {std::pair<std::string, std::string>{"Hermes", brand}, {"HERMES", upper}}) {
+      for (size_t at = out.find(from); at != std::string::npos; at = out.find(from, at + to.size()))
+        out.replace(at, from.size(), to);
+    }
+    return out;
+  }();
+  return page.c_str();
+}
 
 std::string random_hex(size_t bytes) {
   uint8_t random[16];
@@ -79,6 +103,78 @@ bool local_request(httpd_req_t* req) {
 
 }  // namespace
 
+// Nearby networks for the setup page's list. A scan takes the radio off the
+// setup network's channel for a few seconds, long enough for a phone to lose a
+// request that waits on it, so scans run in the background: the page starts one
+// and polls, and the last list stays available meanwhile.
+namespace {
+std::mutex g_scan_mutex;
+std::string g_scan_list = "[]";  // JSON array from the last finished scan
+bool g_scanning = false, g_scanned = false;
+std::atomic<bool> g_scan_finished{false};  // set on the event task, read on the app task
+}  // namespace
+
+bool wifi_scan_begin() {
+  std::lock_guard<std::mutex> lock(g_scan_mutex);
+  if (g_scanning) return true;
+  wifi_scan_config_t config = {};
+  config.show_hidden = false;
+  const esp_err_t err = esp_wifi_scan_start(&config, false);
+  if (err != ESP_OK) {  // a connection attempt can hold the radio; the page asks again
+    ESP_LOGW("hg.wifi", "network scan not started: %s", esp_err_to_name(err));
+    return false;
+  }
+  g_scanning = true;
+  return true;
+}
+
+void wifi_scan_finished() { g_scan_finished = true; }
+
+// After WIFI_EVENT_SCAN_DONE: one entry per name, strongest first. Hidden
+// networks have no name and are left to the page's "Other" field. Runs on the
+// app task, since the default event loop's stack is small.
+void wifi_scan_collect() {
+  if (!g_scan_finished.exchange(false)) return;
+  uint16_t count = 0;
+  esp_wifi_scan_get_ap_num(&count);
+  count = std::min<uint16_t>(count, 30);
+  std::vector<wifi_ap_record_t> records(count);
+  if (!count || esp_wifi_scan_get_ap_records(&count, records.data()) != ESP_OK) {
+    esp_wifi_clear_ap_list();
+    count = 0;
+  }
+  std::sort(records.begin(), records.begin() + count,
+            [](const wifi_ap_record_t& a, const wifi_ap_record_t& b) { return a.rssi > b.rssi; });
+  auto list = hg::json::Value::array();
+  std::vector<std::string> seen;
+  for (uint16_t i = 0; i < count && seen.size() < 20; ++i) {
+    std::string ssid(reinterpret_cast<const char*>(records[i].ssid),
+                     strnlen(reinterpret_cast<const char*>(records[i].ssid), sizeof(records[i].ssid)));
+    if (ssid.empty() || std::find(seen.begin(), seen.end(), ssid) != seen.end()) continue;
+    seen.push_back(ssid);
+    auto net = hg::json::Value::object();
+    net.set("ssid", ssid).set("rssi", static_cast<int>(records[i].rssi))
+       .set("open", records[i].authmode == WIFI_AUTH_OPEN);
+    list.push(std::move(net));
+  }
+  ESP_LOGI("hg.wifi", "network scan: %u networks", static_cast<unsigned>(seen.size()));
+  std::lock_guard<std::mutex> lock(g_scan_mutex);
+  g_scan_list = list.dump();
+  g_scanning = false;
+  g_scanned = true;
+}
+
+std::string wifi_scan_json() {
+  std::lock_guard<std::mutex> lock(g_scan_mutex);
+  return std::string("{\"scanning\":") + (g_scanning ? "true" : "false") +
+         ",\"scanned\":" + (g_scanned ? "true" : "false") + ",\"networks\":" + g_scan_list + "}";
+}
+
+bool wifi_scanning() {
+  std::lock_guard<std::mutex> lock(g_scan_mutex);
+  return g_scanning;
+}
+
 void Wifi::setup_status(std::string status) {
   std::lock_guard<std::mutex> lock(setup_mutex_);
   setup_state_ = std::move(status);
@@ -92,8 +188,16 @@ std::string Wifi::start_setup() {
         (station.ip.addr & station.netmask.addr) == (inet_addr("192.168.4.1") & station.netmask.addr)) return {};
     uint8_t mac[6];
     if (esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP) != ESP_OK) return {};
-    char name[24];
-    std::snprintf(name, sizeof(name), "Hermes-%02X%02X", mac[4], mac[5]);
+    // The network name is the brand (at most 24 bytes, cut between characters) and
+    // the MAC's last two bytes: 32 bytes is the most an SSID holds.
+    std::string brand = CONFIG_HG_BRAND_NAME[0] ? CONFIG_HG_BRAND_NAME : "Hermes";
+    if (brand.size() > 24) {
+      size_t cut = 24;
+      while (cut > 0 && (static_cast<unsigned char>(brand[cut]) & 0xC0) == 0x80) --cut;  // UTF-8 continuation
+      brand.resize(cut);
+    }
+    char name[33];
+    std::snprintf(name, sizeof(name), "%s-%02X%02X", brand.c_str(), mac[4], mac[5]);
     {
       std::lock_guard<std::mutex> lock(setup_mutex_);
       ap_name_ = name;
@@ -121,7 +225,7 @@ std::string Wifi::start_setup() {
     config.lru_purge_enable = true;
     if (httpd_start(&http_, &config) != ESP_OK) { stop_setup(); return {}; }
     for (const auto& route : {std::pair<const char*, httpd_method_t>{"/", HTTP_GET},
-                             {"/api/setup", HTTP_GET}, {"/api/setup", HTTP_POST}}) {
+                             {"/api/setup", HTTP_GET}, {"/api/setup", HTTP_POST}, {"/api/scan", HTTP_GET}}) {
       httpd_uri_t uri = {};
       uri.uri = route.first;
       uri.method = route.second;
@@ -129,6 +233,7 @@ std::string Wifi::start_setup() {
       uri.user_ctx = this;
       if (httpd_register_uri_handler(http_, &uri) != ESP_OK) { stop_setup(); return {}; }
     }
+    wifi_scan_begin();  // the list is ready by the time a phone opens the page
     setup_until_ = static_cast<uint32_t>(esp_timer_get_time() / 1000) + 600000;
     close_at_ = 0;
   }
@@ -174,7 +279,20 @@ esp_err_t Wifi::setup_http(httpd_req_t* req) {
   if (!local_request(req)) return error_response(req, "403 Forbidden", "Open setup from the device's temporary Wi-Fi network");
   if (req->method == HTTP_GET && std::strcmp(req->uri, "/") == 0) {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_sendstr(req, setup_page);
+    return httpd_resp_sendstr(req, branded_setup_page());
+  }
+  if (req->method == HTTP_GET && std::strncmp(req->uri, "/api/scan", 9) == 0) {
+    // ?refresh=1 starts a new scan; a first visit starts one if none ran yet.
+    bool idle = false;
+    {
+      std::lock_guard<std::mutex> lock(self->setup_mutex_);
+      idle = self->accepting_setup_;  // not while a connection is being checked
+    }
+    const std::string state = wifi_scan_json();
+    if (idle && (std::strstr(req->uri, "refresh=1") || state.find("\"scanned\":false") != std::string::npos))
+      wifi_scan_begin();
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, wifi_scan_json().c_str());
   }
   if (req->method == HTTP_GET) {
     auto result = hg::json::Value::object();

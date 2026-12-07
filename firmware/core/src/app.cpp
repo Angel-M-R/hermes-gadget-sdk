@@ -1,6 +1,8 @@
 #include "hg/app.hpp"
+#include "hg/adpcm.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 
@@ -11,8 +13,10 @@ namespace hg {
 namespace {
 
 constexpr uint32_t kBootScreenMs = 800;
-constexpr uint32_t kConnectTimeoutMs = 10000;
-constexpr uint32_t kHandshakeTimeoutMs = 10000;
+// A TLS handshake on a small chip without ECC hardware (ESP32-C3) takes 5-6 s
+// over a slow link; cutting it short only starts the same slow work again.
+constexpr uint32_t kConnectTimeoutMs = 25000;
+constexpr uint32_t kHandshakeTimeoutMs = 15000;
 constexpr uint32_t kStableSessionMs = 30000;
 constexpr uint32_t kMinUtteranceMs = 350;
 constexpr uint32_t kMaxUtteranceMs = 60000;  // the hub's default max_utterance_s
@@ -30,7 +34,6 @@ constexpr uint8_t kPromptLines = 4;           // ...and on a question (the rende
 constexpr uint32_t kFrameMs = 100;
 constexpr uint32_t kSensorIntervalMs = 2000;
 constexpr uint32_t kDefaultCardMs = 15000;
-constexpr size_t kMicChunkSamples = 640;  // 40 ms at 16 kHz per binary frame
 constexpr size_t kOtaAckBytes = 16 * 1024;  // a firmware update acknowledges every 16 KB written
 constexpr uint32_t kOtaIdleMs = 30000;      // ...and is abandoned when no data comes for this long
 constexpr uint32_t kOtaRestartMs = 1000;    // time for ota.done to leave before the restart
@@ -151,7 +154,7 @@ void App::begin() {
   device_id_ = proto::device_id_for_key(key_.data(), key_.size());
   load_settings();
   if (hal_.mic && profile_.recording_alloc) {
-    const size_t bytes = RecordingBuffer::bytes_for(kMaxUtteranceMs, profile_.mic_rate);
+    const size_t bytes = RecordingBuffer::bytes_for(kMaxUtteranceMs, upload_rate());
     if (recording_.reserve(profile_.recording_alloc, bytes))
       log(LogLevel::Info, "recording buffer: " + std::to_string(bytes / 1024) + " KB");
     else
@@ -349,12 +352,14 @@ void App::send_hello() {
   }
   if (hal_.mic) {
     json::Value m = json::Value::object();
-    m.set("rate", profile_.mic_rate).set("format", "pcm16");
+    m.set("rate", upload_rate()).set("format", "pcm16");
     caps.set("mic", m);
   }
   if (hal_.speaker) {
     json::Value s = json::Value::object();
-    s.set("rate", profile_.speaker_rate).set("format", "pcm16");
+    json::Value formats = json::Value::array();
+    formats.push("pcm16").push("ima-adpcm");
+    s.set("rate", profile_.speaker_rate).set("format", "pcm16").set("formats", formats);
     caps.set("speaker", s);
   }
   json::Value inputs = json::Value::array();
@@ -432,6 +437,12 @@ void App::h_welcome(const json::Value& m) {
   online_since_ = now();
   attempts_ = 0;
   paired_ = m["paired"].as_bool();
+  if (crash_report) {
+    // Kept until a send succeeds, so a link that drops now retries on the next welcome.
+    json::Value msg = proto::message("event");
+    msg.set("name", "crash").set("data", *crash_report).set("notify", false);
+    if (send(msg)) crash_report.reset();
+  }
   int hb = static_cast<int>(m["heartbeat_s"].as_int(20));
   heartbeat_ms_ = static_cast<uint32_t>(std::max(5, std::min(300, hb))) * 1000u;
   if (paired_) {
@@ -560,7 +571,8 @@ void App::h_audio_start(const json::Value& m) {
   if (settings_open()) close_settings();
   if (!hal_.speaker || mode_ == Mode::Listening || recording_state_ == Recording::Uploading) return;
   uint32_t rate = static_cast<uint32_t>(m["rate"].as_int(profile_.speaker_rate));
-  if (m["format"].str_or("pcm16") != "pcm16") {
+  const std::string format(m["format"].str_or("pcm16"));
+  if (format != "pcm16" && format != "ima-adpcm") {
     log(LogLevel::Warn, "unsupported audio format");
     return;
   }
@@ -569,6 +581,7 @@ void App::h_audio_start(const json::Value& m) {
     return;
   }
   in_stream_ = static_cast<int>(m["stream"].as_int(0));
+  in_adpcm_ = format == "ima-adpcm";
   last_turn_rx_ = now();
   status_.clear();  // audible reply: the working-state phrase is over
   if (mode_ != Mode::Responding) {
@@ -608,6 +621,12 @@ void App::on_transport_binary(const uint8_t* data, size_t len) {
   }
   if (f.channel == proto::Channel::Audio) {
     if (in_stream_ < 0 || f.stream != in_stream_ || !hal_.speaker) return;
+    if (in_adpcm_) {
+      pcm_buf_.resize(adpcm::samples_in(f.payload, f.payload_len));
+      const size_t n = adpcm::decode(f.payload, f.payload_len, pcm_buf_.data(), pcm_buf_.size());
+      if (n) hal_.speaker->write(pcm_buf_.data(), n);
+      return;
+    }
     size_t n = f.payload_len / 2;
     pcm_buf_.resize(n);
     std::memcpy(pcm_buf_.data(), f.payload, n * 2);  // payload may be unaligned
@@ -806,6 +825,10 @@ void App::on_button(Button button, bool pressed) {
   }
   if (!wifi_setup_text_.empty()) {
     if (button == Button::Cancel && !pressed) close_wifi_setup();
+    if ((button == Button::Up || button == Button::Down) && pressed && wifi_setup_qr_.ok()) {
+      wifi_setup_details_ = !wifi_setup_details_;
+      update_model();
+    }
     return;
   }
   const auto bit = static_cast<uint8_t>(1u << static_cast<unsigned>(button));
@@ -964,6 +987,8 @@ void App::start_listening(bool hands_free) {
     set_hint_flash(tr("Microphone unavailable"));
     return;
   }
+  decim_prev_ = 0;
+  decim_have_mid_ = false;
   discard_recording("replaced");
   hands_free_ = hands_free;
   talk_release_pending_ = false;
@@ -1038,9 +1063,31 @@ void App::cancel_listening(std::string_view why) {
   mode_since_ = now();
 }
 
+uint32_t App::upload_rate() const {
+  const uint32_t half = profile_.mic_upload_rate;
+  return half && half * 2 == profile_.mic_rate ? half : profile_.mic_rate;
+}
+
+const int16_t* App::to_upload_rate(const int16_t* samples, size_t& count) {
+  if (upload_rate() == profile_.mic_rate) return samples;
+  decimated_.clear();
+  for (size_t i = 0; i < count; ++i) {
+    if (!decim_have_mid_) {
+      decim_mid_ = samples[i];
+      decim_have_mid_ = true;
+      continue;
+    }
+    decimated_.push_back(static_cast<int16_t>((decim_prev_ + 2 * decim_mid_ + samples[i]) / 4));
+    decim_prev_ = samples[i];
+    decim_have_mid_ = false;
+  }
+  count = decimated_.size();
+  return decimated_.data();
+}
+
 bool App::send_audio_start() {
   json::Value start = proto::message("audio.start");
-  start.set("id", request_id_).set("stream", mic_stream_).set("rate", profile_.mic_rate)
+  start.set("id", request_id_).set("stream", mic_stream_).set("rate", upload_rate())
       .set("format", "pcm16").set("mode", hands_free_ ? "tap" : "hold");
   return send(start);
 }
@@ -1062,7 +1109,7 @@ void App::pump_recording() {
     recording_started_ = true;
   }
   const bool finished = recording_state_ == Recording::Uploading;
-  constexpr size_t chunk = kMicChunkSamples * sizeof(int16_t);
+  const size_t chunk = mic_chunk_samples() * sizeof(int16_t);
   for (unsigned i = 0; i < 8 && (recording_.unsent() >= chunk || (finished && recording_.unsent())); ++i) {
     const size_t size = std::min(chunk, recording_.unsent());
     if (!send_mic_frame(recording_.next(), size)) return;
@@ -1136,13 +1183,15 @@ void App::on_mic_samples(const int16_t* samples, size_t count) {
   if (mode_ != Mode::Listening || count == 0) return;
   if (recording_cue_pending_) return;  // don't send the local start cue to STT
   level_ = level_percent(rms(samples, count));
+  size_t upload_count = count;
+  const int16_t* upload = to_upload_rate(samples, upload_count);
   if (recording_state_ == Recording::Capturing) {
-    recording_.append(samples, count);
+    recording_.append(upload, upload_count);
     pump_recording();
   } else {
-    for (size_t off = 0; off < count;) {
-      const size_t n = std::min(kMicChunkSamples, count - off);
-      if (!send_mic_frame(samples + off, n * sizeof(int16_t))) ++mic_seq_;
+    for (size_t off = 0; off < upload_count;) {
+      const size_t n = std::min(mic_chunk_samples(), upload_count - off);
+      if (!send_mic_frame(upload + off, n * sizeof(int16_t))) ++mic_seq_;
       off += n;
     }
   }
@@ -1462,6 +1511,24 @@ void App::h_ota_abort(const json::Value&) {
 // --------------------------------------------------------------------------
 // Main loop
 
+// Signal bars for the top bar: the usual phone thresholds.
+static int8_t wifi_bars_for(std::optional<int> rssi) {
+  if (!rssi) return 0;
+  return *rssi >= -55 ? 4 : *rssi >= -66 ? 3 : *rssi >= -77 ? 2 : 1;
+}
+
+void App::wifi_tick() {
+  if (!wifi_rssi) return;
+  const uint32_t t = now();
+  if (wifi_read_ && t - wifi_read_at_ < 3000) return;
+  wifi_read_ = true;
+  wifi_read_at_ = t;
+  const int8_t bars = network_up_ ? wifi_bars_for(wifi_rssi()) : 0;
+  if (bars == wifi_bars_) return;
+  wifi_bars_ = bars;
+  update_model();
+}
+
 void App::tick() {
   const uint32_t t = now();
   if (recording_cue_pending_ && (!hal_.speaker->busy() || t - recording_cue_at_ >= 500)) {
@@ -1469,6 +1536,7 @@ void App::tick() {
     recording_cue_pending_ = false;
   }
   power_tick();
+  wifi_tick();
   settings_tick();
 
   if (phase_ == Phase::Boot && static_cast<int32_t>(t - boot_until_) >= 0) {
@@ -1602,6 +1670,7 @@ void App::update_model() {
   m.yes.clear();
   m.no.clear();
   m.qr = nullptr;
+  m.qr_caption.clear();
   m.hero = false;
   m.caption_lines = 1;
   m.scroll = scroll_;
@@ -1625,13 +1694,15 @@ void App::update_model() {
   m.battery_icon = battery_display_ != BatteryIndicator::Percentage;
   m.battery_text = battery_display_ != BatteryIndicator::Icon;
   m.usb_power = false;
+  m.wifi = wifi_rssi ? (network_up_ ? std::max<int8_t>(wifi_bars_, 1) : 0) : -1;
   if (power_status_) m.usb_power = battery_display_ != BatteryIndicator::Off &&
       power_status_->battery_present == false && power_status_->external_power == true;
   if (battery_display_ != BatteryIndicator::Off && battery_readable()) {
     const auto& p = *power_status_;
     m.battery = static_cast<int8_t>(std::min<int>(*p.battery_percent, 100));
     m.battery_charging = p.charging == true;
-    m.battery_low = *p.battery_percent <= 10 && p.external_power == false;
+    // Unknown external power counts as on battery: a gauge that can't see USB still warns.
+    m.battery_low = *p.battery_percent <= 10 && p.external_power != true;
   }
 
   switch (phase_) {
@@ -1647,15 +1718,24 @@ void App::update_model() {
     m.headline = tr("Wi-Fi setup");
     m.detail = tr("Connect your phone");
     m.body = wifi_setup_text_;
-    m.qr = wifi_setup_qr_.ok() ? &wifi_setup_qr_ : nullptr;
+    m.qr = wifi_setup_qr_.ok() && !wifi_setup_details_ ? &wifi_setup_qr_ : nullptr;
+    if (m.qr) {
+      // Where the full text leaves the code no room: scan to join, then the
+      // page's address (from the port's instructions), and the way to the rest.
+      const size_t at = wifi_setup_text_.find("http://");
+      std::string address = at == std::string::npos ? "" : wifi_setup_text_.substr(at + 7);
+      address = address.substr(0, address.find('\n'));
+      m.qr_caption = tr("Scan, then open") + std::string("\n") + address;
+    }
     m.scroll = 0;
     m.hint = profile_.touch_screen ? tr("Swipe down to close") : cancel + tr(" to close");
-    if (ui_) ui_->render(m);
+    if (m.qr && profile_.has_scroll_buttons) m.hint = tr("UP: show details");
+    render_model();
     return;
   }
   if (settings_open()) {
     settings_model();
-    if (ui_ && !display_sleeping_) ui_->render(m);
+    if (!display_sleeping_) render_model();
     return;
   }
 
@@ -1793,7 +1873,7 @@ void App::update_model() {
   bool keeps_detail = m.screen == Screen::Pairing || m.screen == Screen::Boot || m.screen == Screen::Prompt;
   if (!notice_.empty() && !keeps_detail) m.detail = notice_;
   if (m.screen == Screen::Ready && m.hero && power_status_ && power_status_->battery_percent &&
-      *power_status_->battery_percent <= 10 && power_status_->external_power == false)
+      *power_status_->battery_percent <= 10 && power_status_->external_power != true)
     m.detail = tr("Low battery: connect USB");
   if (!hint_flash_.empty()) m.hint = hint_flash_;
   if (quick_controls_open_) {
@@ -1809,7 +1889,35 @@ void App::update_model() {
     m.reading = m.hero ? Reading::Recall : (reading_paused_ ? Reading::Paused : Reading::Auto);
     if (m.hero && m.detail == tr("Ask me anything")) m.detail = m.hint;
   }
-  if (ui_ && !display_sleeping_) ui_->render(m);
+  if (!display_sleeping_) render_model();
+}
+
+// Draws the model, with the assistant's name swapped for the board's brand. The
+// swap is made in place, so a frame that changed nothing allocates nothing. A
+// field can keep its text from the frame before, so a "Hermes" that already
+// sits inside the brand (as in "Hermes AI") is left alone: the swap never
+// applies twice.
+void App::render_model() {
+  if (!ui_) return;
+  const std::string& brand = profile_.brand;
+  if (!brand.empty() && brand != "Hermes") {
+    UiModel& m = model_;
+    const size_t inner = brand.find("Hermes");  // where "Hermes" sits in the brand, if it does
+    for (std::string* s : {&m.title, &m.headline, &m.detail, &m.body, &m.hint, &m.yes, &m.no, &m.qr_caption})
+      for (size_t at = s->find("Hermes"); at != std::string::npos; at = s->find("Hermes", at)) {
+        if (inner != std::string::npos && at >= inner && s->compare(at - inner, brand.size(), brand) == 0) {
+          at += brand.size() - inner;  // already branded
+          continue;
+        }
+        s->replace(at, 6, brand);
+        at += brand.size();
+      }
+    if (m.boot_name == "HERMES") {
+      m.boot_name = brand;
+      for (char& c : m.boot_name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+  }
+  ui_->render(model_);
 }
 
 // --------------------------------------------------------------------------
@@ -1889,8 +1997,11 @@ std::string App::console(std::string_view raw) {
     std::string keys;
     for (const char* k : kSettingKeys) keys += std::string(" ") + k;
     for (const auto& k : profile_.extra_settings) keys += " " + k;
+    std::string extra;
+    for (const auto& c : profile_.extra_commands) extra += " | " + c;
     return "@help commands: status | diag [log] | get <key> | set <key> <value> | say <text> | talk | release | "
-           "cancel | new-session | settings [close] | wifi-setup [close] | yes | no | reconnect | forget-key | factory-reset   keys:" + keys;
+           "cancel | new-session | settings [close] | wifi-setup [close] | yes | no | reconnect | forget-key | factory-reset" +
+           extra + "   keys:" + keys;
   }
   if (cmd == "status") return "@status " + status_json();
   if (cmd == "wifi-setup") {

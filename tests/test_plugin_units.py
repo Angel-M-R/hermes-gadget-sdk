@@ -225,3 +225,55 @@ def test_battery_log_rolls_over_a_full_file(tmp_path):
     assert (tmp_path / "hg-1.1.csv").exists()
     assert (tmp_path / "hg-1.csv").stat().st_size < 400
     assert (tmp_path / "hg-1.csv").read_text().startswith("time,unix_s,battery_mv")
+
+
+def test_adpcm_blocks_are_a_quarter_of_pcm16_and_decode_back_close():
+    rate, n = 16000, 640  # one 40 ms frame
+    pcm = struct.pack(f"<{n}h", *(int(9000 * math.sin(i * 0.11) + 3000 * math.sin(i * 0.53)) for i in range(n)))
+    enc = audio.AdpcmEncoder()
+    first = enc.encode(pcm)
+    second = enc.encode(pcm)  # the step index carries over, so the second block starts adapted
+    assert len(first) == len(second) == audio.ADPCM_HEADER + n // 2
+    back = struct.unpack(f"<{n}h", audio.adpcm_decode(second))
+    orig = struct.unpack(f"<{n}h", pcm)
+    noise = sum((a - b) ** 2 for a, b in zip(orig, back))
+    signal = sum(a * a for a in orig)
+    assert 10 * math.log10(signal / noise) > 20
+    odd = enc.encode(pcm[:14])  # 7 samples: the last nibble is padding
+    assert len(audio.adpcm_decode(odd)) == 14
+    with pytest.raises(ValueError):
+        audio.adpcm_decode(b"\x00\x00\xc8\x00")
+
+
+def test_speech_goes_out_compressed_only_to_devices_that_offer_it():
+    import asyncio
+
+    from hermes_gadget_plugin import hub as hubmod
+
+    class Session:
+        speaker_rate = 16000
+
+        def __init__(self, formats):
+            self.speaker_formats = formats
+            self.sent, self.messages = [], []
+
+        async def send_json(self, message):
+            self.messages.append(message)
+
+        async def send_binary(self, data):
+            self.sent.append(data)
+
+    async def play(formats):
+        session = Session(formats)
+        out = hubmod.AudioOut(session, stream=3, src_rate=16000)
+        await out.start()
+        out.write(b"\x10\x00" * 640 * 3)
+        out.finish()
+        await asyncio.wait_for(out.done.wait(), 5)
+        return session
+
+    plain = asyncio.run(play(("pcm16",)))
+    packed = asyncio.run(play(("pcm16", "ima-adpcm")))
+    assert plain.messages[0]["format"] == "pcm16" and packed.messages[0]["format"] == "ima-adpcm"
+    assert [len(f) for f in plain.sent] == [4 + 1280] * 3
+    assert [len(f) for f in packed.sent] == [4 + audio.ADPCM_HEADER + 320] * 3

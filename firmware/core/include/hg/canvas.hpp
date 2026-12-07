@@ -38,10 +38,13 @@ class Canvas {
   // drawn in `color`, clear bits are left untouched.
   void bitmap1(int x, int y, int w, int h, const uint8_t* bits, uint16_t color);
 
-  // Text at an integer scale; returns the x after the last glyph.
+  // Text at an integer scale; returns the x after the last glyph. Chinese
+  // characters take two cells and rise font::kWideRise above `y`.
   int text(int x, int y, std::string_view s, int scale, uint16_t color);
   static int text_width(std::string_view s, int scale);
   static int line_height(int scale);
+  // Line pitch for text that holds Chinese characters (see has_wide()).
+  static int tall_line_height(int scale);
 
   // Copies a w*h RGB565 block (native byte order) into the framebuffer.
   void blit(int x, int y, int w, int h, const uint16_t* src);
@@ -56,8 +59,8 @@ class Canvas {
   int clip_y1_ = 1 << 30;
 };
 
-// Greedy word wrap to `max_chars` columns. Honours '\n'; breaks words longer
-// than a line.
+// Greedy word wrap to `max_chars` display columns. Honours '\n'; breaks words
+// longer than a line, and runs of Chinese text between any two characters.
 std::vector<std::string> wrap_text(std::string_view text, int max_chars);
 
 }  // namespace hg

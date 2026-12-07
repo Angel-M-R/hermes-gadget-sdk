@@ -1,5 +1,8 @@
 // Serial console: every line goes to hg::App::console() on the app task, so the
 // same commands work here, in the simulator and from `hermes-gadget provision`.
+// The one exception is `wifi-scan`, which waits for the radio here, on the
+// console task, so the app keeps running meanwhile; `help` lists it through
+// DeviceProfile::extra_commands.
 #include "port.hpp"  // first: pulls in FreeRTOS.h ahead of task.h/queue.h
 
 #include <cstdio>
@@ -35,6 +38,13 @@ int run(int argc, char** argv) {
   return 0;
 }
 
+int scan(int, char**) {
+  if (!wifi_scan_begin()) { std::printf("@error the radio is busy; try again\n"); return 0; }
+  for (int waited = 0; waited < 10000 && wifi_scanning(); waited += 100) vTaskDelay(pdMS_TO_TICKS(100));
+  std::printf("@networks %s\n", wifi_scan_json().c_str());
+  return 0;
+}
+
 }  // namespace
 
 void begin() {
@@ -48,6 +58,11 @@ void begin() {
     cmd.func = &run;
     esp_console_cmd_register(&cmd);
   }
+  esp_console_cmd_t scan_cmd = {};
+  scan_cmd.command = "wifi-scan";
+  scan_cmd.help = "List nearby Wi-Fi networks (as the phone setup page does)";
+  scan_cmd.func = &scan;
+  esp_console_cmd_register(&scan_cmd);
   esp_console_repl_t* repl = nullptr;
   esp_console_repl_config_t repl_cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
   repl_cfg.prompt = "gadget>";

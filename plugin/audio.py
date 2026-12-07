@@ -129,3 +129,94 @@ def decode_file(path: str, rate: int) -> bytes:
 
 def duration_s(pcm: bytes, rate: int) -> float:
     return len(pcm) / 2 / rate if rate else 0.0
+
+
+# IMA ADPCM, one self-contained block per audio frame: a quarter of the bytes of
+# pcm16, so speech keeps up on slow, high-latency links. Layout (little-endian):
+# int16 first sample, uint8 step index, uint8 padding nibbles (0/1), then 4-bit
+# codes for the remaining samples, low nibble first. The device's decoder is
+# firmware/core/src/adpcm.cpp.
+_ADPCM_STEPS = (
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408,
+    449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630,
+    9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767)
+_ADPCM_INDEX = (-1, -1, -1, -1, 2, 4, 6, 8)
+ADPCM_HEADER = 4
+
+
+class AdpcmEncoder:
+    """Encodes pcm16 frames as IMA ADPCM blocks, carrying the step index across blocks."""
+
+    def __init__(self):
+        self.index = 0
+
+    def encode(self, pcm: bytes) -> bytes:
+        samples = _samples(pcm)
+        n = len(samples)
+        if n == 0:
+            return b""
+        steps, adjust = _ADPCM_STEPS, _ADPCM_INDEX
+        predictor = samples[0]
+        index = self.index
+        out = bytearray(ADPCM_HEADER + n // 2)
+        out[0:2] = int(predictor).to_bytes(2, "little", signed=True)
+        out[2] = index
+        out[3] = (n - 1) % 2
+        for i in range(1, n):
+            step = steps[index]
+            diff = samples[i] - predictor
+            code = 0
+            if diff < 0:
+                code, diff = 8, -diff
+            if diff >= step:
+                code |= 4
+                diff -= step
+            half = step >> 1
+            if diff >= half:
+                code |= 2
+                diff -= half
+            if diff >= step >> 2:
+                code |= 1
+            delta = step >> 3
+            if code & 4:
+                delta += step
+            if code & 2:
+                delta += half
+            if code & 1:
+                delta += step >> 2
+            predictor = predictor - delta if code & 8 else predictor + delta
+            predictor = -32768 if predictor < -32768 else 32767 if predictor > 32767 else predictor
+            index += adjust[code & 7]
+            index = 0 if index < 0 else 88 if index > 88 else index
+            pos = ADPCM_HEADER + (i - 1) // 2
+            out[pos] |= code if (i - 1) % 2 == 0 else code << 4
+        self.index = index
+        return bytes(out)
+
+
+def adpcm_decode(block: bytes) -> bytes:
+    """pcm16 for one block (the reference the firmware's decoder matches)."""
+    if len(block) < ADPCM_HEADER or block[2] > 88 or block[3] > 1 or block[3] > (len(block) - ADPCM_HEADER) * 2:
+        raise ValueError("malformed ADPCM block")
+    predictor = int.from_bytes(block[0:2], "little", signed=True)
+    index = block[2]
+    n = 1 + (len(block) - ADPCM_HEADER) * 2 - block[3]
+    out = array("h", [predictor])
+    for i in range(1, n):
+        byte = block[ADPCM_HEADER + (i - 1) // 2]
+        code = byte & 0x0F if (i - 1) % 2 == 0 else byte >> 4
+        step = _ADPCM_STEPS[index]
+        delta = step >> 3
+        if code & 4:
+            delta += step
+        if code & 2:
+            delta += step >> 1
+        if code & 1:
+            delta += step >> 2
+        predictor = predictor - delta if code & 8 else predictor + delta
+        predictor = max(-32768, min(32767, predictor))
+        index = max(0, min(88, index + _ADPCM_INDEX[code & 7]))
+        out.append(predictor)
+    return _to_bytes(out)

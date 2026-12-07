@@ -44,6 +44,8 @@ const char* localized(const char* english, Language language) {
     {"Power off", "Apagar"},
     {"Wi-Fi setup", "Configurar Wi-Fi"},
     {"Back to Hermes", "Volver a Hermes"},
+    {"Scan, then open", "Escanea y abre"},
+    {"UP: show details", "UP: ver datos"},
     {"Pause before sending", "Pausa para enviar"},
     {"Recording sounds", "Sonidos al grabar"},
     {"Language", "Idioma"},

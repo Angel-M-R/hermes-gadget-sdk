@@ -54,7 +54,7 @@ Because the id is derived from the key, nobody can claim another device's id wit
                "text_cols": 25, "text_rows": 8,
                "image": {"width": 320, "height": 196, "format": "rgb565"}},
    "mic": {"rate": 16000, "format": "pcm16"},
-   "speaker": {"rate": 16000, "format": "pcm16"},
+   "speaker": {"rate": 16000, "format": "pcm16", "formats": ["pcm16", "ima-adpcm"]},
    "inputs": ["talk", "cancel", "up", "down"],
    "talk_mode": "hold"},
  "actions": [{"name": "led.set", "description": "Set the status LED colour.",
@@ -147,6 +147,17 @@ Reply text is already shaped for the device. The host strips Markdown and folds 
 3. `{"type": "audio.end", "stream": 7}` marks normal completion; `{"type": "audio.abort", "stream": 7}` means stop now.
 
 The server resamples to the device's declared speaker rate. It also paces frames to real time, at most 0.5 s ahead, so a jitter buffer of about 1 s is enough. A new `audio.start` replaces the stream that is playing.
+
+`format` is `pcm16` unless the device lists `ima-adpcm` in `caps.speaker.formats`. The server then sends speech as IMA ADPCM, a quarter of the bytes, so it keeps up on slow, high-latency links. Each frame is one self-contained block that decodes on its own:
+
+| Bytes | Field |
+|---|---|
+| 0–1 | first sample, int16 little-endian |
+| 2 | step index, 0–88, for the codes that follow |
+| 3 | padding nibbles at the end, 0 or 1 |
+| 4… | one 4-bit code per further sample, low nibble first |
+
+A device that omits `formats` only ever gets `pcm16`. The reference decoder is `firmware/core/src/adpcm.cpp`.
 
 ### Display
 

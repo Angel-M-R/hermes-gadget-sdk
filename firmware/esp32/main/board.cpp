@@ -32,6 +32,8 @@ namespace {
 #define HG_BOARD_NAME "crowpanel-5.0"
 #elif CONFIG_HG_BOARD_WS_ESP32S3_LCD_154
 #define HG_BOARD_NAME "waveshare-esp32s3-lcd-154"
+#elif CONFIG_HG_BOARD_FOLOTOY_PASSPORT
+#define HG_BOARD_NAME "folotoy-ai-passport"
 #else
 #define HG_BOARD_NAME "custom"
 #endif
@@ -241,6 +243,66 @@ BoardConfig make() {
   b.buttons = {0, 4, -1, -1};
   b.talk_label = "BOOT";
   b.cancel_label = "PLUS";
+  return b;
+}
+#elif CONFIG_HG_BOARD_FOLOTOY_PASSPORT
+// FoloToy AI Passport: ESP32-C3 (no PSRAM), 8 MB flash, 240x320 ST7789P3 with
+// rounded glass corners, an ES8311 codec with an analog microphone and an
+// always-on amplifier, three keys on one ADC pin, a CW2017 fuel gauge.
+// Pins: docs/hardware.md#folotoy-ai-passport (FoloToy's board support package).
+
+// Wanli New Energy 500 mAh, profile2 / XIL40X / 2026-10-20: the vendor's bytes
+// for the CW2017, as FoloToy's board support package (MIT) loads them.
+constexpr uint8_t kPassportBatteryProfile[80] = {
+    0x5A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAF, 0xCA, 0xCA, 0xC0, 0xB4, 0xA8, 0xCB, 0xAA,
+    0x9F, 0xCF, 0xB5, 0x8A, 0x70, 0x56, 0x4B, 0x40, 0x34, 0x2B, 0x22, 0x55, 0x41, 0xD2, 0x30, 0xD7,
+    0xC9, 0xBE, 0xAE, 0xC8, 0xAE, 0x97, 0x9D, 0x98, 0x94, 0x9F, 0xB6, 0x89, 0x73, 0x65, 0x57, 0x49,
+    0x3D, 0x50, 0x74, 0x87, 0xA3, 0x9B, 0x5E, 0x38, 0x00, 0x00, 0xAB, 0x02, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB7,
+};
+
+BoardConfig make() {
+  BoardConfig b{};
+  b.name = kBoardName;
+  b.lcd.enabled = true;
+  b.lcd.controller = LcdController::St7789P3;
+  b.lcd.width = 240;
+  b.lcd.height = 320;
+  b.lcd.swap_xy = false;
+  b.lcd.mirror_x = false;
+  b.lcd.mirror_y = false;
+  b.lcd.invert = true;
+  b.lcd.mosi = 9;
+  b.lcd.sclk = 8;
+  b.lcd.cs = 1;
+  b.lcd.dc = 20;
+  b.lcd.rst = -1;  // tied to 3.3 V: the driver resets the panel with SWRESET
+  b.lcd.backlight = 21;
+  b.lcd.spi_mhz = 80;
+  b.lcd.corner_radius = 30;
+  // No PSRAM, and no internal block holds a 150 KB framebuffer: draw at 120x160.
+  b.lcd.pixel_scale = 2;
+  b.i2c = {10, 7, 400000};
+  b.codec.enabled = true;
+  b.codec.mclk = 6;
+  b.codec.bclk = 5;
+  b.codec.ws = 3;
+  b.codec.dout = 2;
+  b.codec.din = 4;
+  b.codec.pa = -1;  // the amplifier is always on
+  b.codec.mic = MicCodec::Es8311;
+  // 3.3 V pulled up through 10k; UP shorts the pin to ground, DOWN pulls it to
+  // ~300 mV through 1k and OK to ~595 mV through 2.2k. Window edges sit halfway.
+  b.adc_keys.gpio = 0;
+  b.adc_keys.keys[0] = {150, AdcKeysConfig::Up};
+  b.adc_keys.keys[1] = {447, AdcKeysConfig::Down};
+  b.adc_keys.keys[2] = {1900, AdcKeysConfig::Talk};
+  b.adc_keys.count = 3;
+  b.adc_keys.released_min_mv = 1900;
+  b.cw2017 = true;
+  b.cw2017_profile = &kPassportBatteryProfile;
+  b.talk_label = "OK";
+  b.cancel_label = "hold DOWN";
   return b;
 }
 #elif CONFIG_HG_BOARD_BOX3

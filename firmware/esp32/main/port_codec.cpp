@@ -22,6 +22,12 @@ const char* TAG = "hg.codec";
 constexpr size_t kMicChunk = 320;             // 20 ms at 16 kHz
 constexpr size_t kSpeakerBuffer = 48 * 1024;  // ~1.5 s at 16 kHz; the server paces 0.5 s ahead
 constexpr size_t kSpeakerChunk = 512;         // samples per codec write
+// Network audio arrives in bursts. Playback waits for this much before it starts,
+// and again after running dry mid-reply, so a slow patch becomes one short pause
+// instead of many clicks. It never waits longer than kPrimeMaxMs for more.
+constexpr size_t kPrimeBytes = CodecAudio::kRate * sizeof(int16_t) * 300 / 1000;
+constexpr size_t kReprimeBytes = CodecAudio::kRate * sizeof(int16_t) * 200 / 1000;
+constexpr uint32_t kPrimeMaxMs = 600;
 
 }  // namespace
 
@@ -50,6 +56,14 @@ i2c_master_bus_handle_t bus(const I2cBusConfig& cfg) {
 // --------------------------------------------------------------------------
 // Codecs
 
+// The codec takes the second I2S port on chips with two or more (I2S_NUM_0 stays
+// free for an I2S amplifier), and the only port on single-port chips like the C3.
+#if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
+constexpr int kCodecPort = I2S_NUM_1;
+#else
+constexpr int kCodecPort = I2S_NUM_0;
+#endif
+
 bool CodecAudio::begin(const CodecAudioConfig& cfg, i2c_master_bus_handle_t bus) {
   if (!bus) return false;
   if (cfg.speaker_pa && cfg.pa >= 0) {
@@ -57,7 +71,7 @@ bool CodecAudio::begin(const CodecAudioConfig& cfg, i2c_master_bus_handle_t bus)
     gpio_set_direction(static_cast<gpio_num_t>(cfg.pa), GPIO_MODE_OUTPUT);
     gpio_set_level(static_cast<gpio_num_t>(cfg.pa), 0);
   }
-  i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
+  i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(kCodecPort, I2S_ROLE_MASTER);
   chan.auto_clear = true;  // silence on underrun instead of repeating the last buffer
   if (i2s_new_channel(&chan, &tx_, &rx_) != ESP_OK) return false;
   i2s_std_config_t std_cfg = {};
@@ -78,7 +92,7 @@ bool CodecAudio::begin(const CodecAudioConfig& cfg, i2c_master_bus_handle_t bus)
   i2s_channel_enable(rx_);
 
   audio_codec_i2s_cfg_t i2s_cfg = {};
-  i2s_cfg.port = I2S_NUM_1;
+  i2s_cfg.port = kCodecPort;
   i2s_cfg.rx_handle = rx_;
   i2s_cfg.tx_handle = tx_;
   const audio_codec_data_if_t* data_if = audio_codec_new_i2s_data(&i2s_cfg);
@@ -241,7 +255,7 @@ bool CodecSpeaker::begin(esp_codec_dev_handle_t dev, bool stereo32, int pa) {
   uint8_t* storage = static_cast<uint8_t*>(heap_caps_malloc(kSpeakerBuffer + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   static StaticStreamBuffer_t control;
   if (storage) buffer_ = xStreamBufferCreateStatic(kSpeakerBuffer, 1, storage, &control);
-  else buffer_ = xStreamBufferCreate(16 * 1024, 1);
+  else buffer_ = xStreamBufferCreate(32 * 1024, 1);  // no PSRAM: 1 s in internal RAM
   if (!buffer_) return false;
   stereo32_ = stereo32;
   if (pa >= 0) {
@@ -306,7 +320,13 @@ void CodecSpeaker::task(void* arg) {
   int32_t* stereo = self->stereo_;
   auto& pa = self->pa_;
   bool playing = false;
+  // Priming applies to the stream buffer only: boards with an I2S amplifier
+  // (pa) receive from its own queue, which keeps its own timing.
+  size_t prime = kPrimeBytes;  // bytes to gather before (re)starting; 0 while flowing
+  TickType_t prime_since = 0;
   for (;;) {
+    // A flush comes first: begin() asks for one before a reply's audio arrives,
+    // so emptying the buffer after gathering would throw that audio away.
     if (self->flush_.exchange(false)) {
       if (pa) {
         // abort() already emptied the queue and turned the amplifier off.
@@ -315,11 +335,25 @@ void CodecSpeaker::task(void* arg) {
       } else {
         xStreamBufferReset(self->buffer_);
       }
+      prime = kPrimeBytes;
+      prime_since = xTaskGetTickCount();
+    }
+    if (pa || !self->open_.load() || !prime) {
+      prime_since = xTaskGetTickCount();  // gathering, when it starts, is timed from here
+    } else {
+      if (xStreamBufferBytesAvailable(self->buffer_) < prime &&
+          xTaskGetTickCount() - prime_since < pdMS_TO_TICKS(kPrimeMaxMs)) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        continue;
+      }
+      prime = 0;
     }
     uint32_t generation = 0;
     size_t got = pa ? pa->receive(chunk, sizeof(chunk), generation)
                     : xStreamBufferReceive(self->buffer_, chunk, sizeof(chunk), pdMS_TO_TICKS(20));
     if (got == 0) {
+      if (!self->open_) prime = kPrimeBytes;  // the next reply primes from the start
+      else if (playing) prime = kReprimeBytes;  // ran dry mid-reply: gather a little first
       if (playing && !self->open_) {
         // Everything queued has been written out: mute so the amplifier stays quiet.
         self->draining_ = false;

@@ -24,6 +24,8 @@
 
 ### Hardware and setup
 
+- The phone setup page lists the networks the gadget can see, strongest first with signal bars, with **Scan again** and a field for a hidden network. The serial console's `wifi-scan` prints the same list.
+- Board support for the FoloToy AI Passport (ESP32-C3, no PSRAM, 8 MB flash): 240×320 ST7789P3 panel drawn at half resolution, ES8311 audio with an 8 kHz upload, three keys on one ADC pin and a CW2017 fuel gauge. Two 3.9 MB app slots leave room for the Chinese font and are meant to keep over-the-air updates; the two-slot layout and OTA are not yet checked on hardware (daily use ran on an earlier dual-boot layout). Installing it replaces the card's factory firmware; the hardware guide shows how to back it up first. Experimental: in daily use with a real Hermes gateway; the full physical checklist is not recorded.
 - Board support for the Elecrow CrowPanel 5.0-inch HMI (DIS07050H): 800×480 ILI6122/ILI5960 RGB panel, GT911 capacitive touch, ESP32-S3-WROOM-1-N4R8 with 8 MB PSRAM. The shared RGB display driver now also drives a panel with no command bring-up, expander or enable line (the ILI6122) alongside the CrowPanel 2.1-inch's ST7701-over-PCF8574 path, and takes its scanout timings and red/blue order from the board config. The touch driver reads its IRQ pin from the board config instead of a fixed GPIO. Experimental: a boot smoke check passed, but rendering, colours, brightness and touch coordinates are not yet verified. Contributed by Richard Ahlquist (@rahlquist).
 - The AMOLED-1.75C (SKU 33691) has a physical report in the hardware verification guide. It covers the whole checklist on a working branch rather than a build of `main`, and found the refused OTA updates and the freeze after a Wi-Fi loss that are fixed under Firmware. The port stays experimental. Contributed by Antonio Lourenco (@tozes).
 - Show a QR code on the Wi-Fi setup screen so a phone camera can join the gadget's temporary network without typing. The code encodes the network name and password with the standard `WIFI:` scheme. The instructions stay printed beside it, since the phone still opens the setup address and some phones cannot scan. Screens without room for a scannable code beside the instructions keep the text-only screen.
@@ -31,6 +33,11 @@
 
 ### Firmware
 
+- Draw Chinese text: 12×12 glyphs for the Chinese characters of GB2312 and Big5, CJK punctuation and fullwidth forms, from Fusion Pixel Font (OFL 1.1), plus the accented letters of pinyin. Lines holding them grow to fit.
+- Play speech sent as IMA ADPCM, a quarter of the bytes of PCM, and offer it in `hello` (`caps.speaker.formats`).
+- After a panic, watchdog or brownout restart, send Hermes one `crash` event with the reason, the registers for `addr2line` and the last log lines.
+- Show Wi-Fi signal bars beside the battery. Keep the radio out of modem sleep during a conversation, wait longer for TLS on chips without crypto acceleration, and keep queue room for the message that ends a recording when the link is slower than the microphone.
+- `CONFIG_HG_BRAND_NAME` replaces "Hermes" in what the screen shows.
 - A dark screen stays dark while Wi-Fi or the connection to Hermes drops and reconnects; it used to light up and, without a screen timeout, stay on until someone turned it off. Contributed by Antonio Lourenco (@tozes).
 - The AMOLED-1.75C shows its battery percentage from a discharge curve measured on its 500 mAh cell, smoothed over a minute and never rising on battery, instead of the AXP2101 gauge, which read up to 14 points low on this cell, or the linear voltage estimate used when the gauge is invalid, which was off by up to 13 points. While charging it follows a charge curve measured on the same cell, never falling, and shows 100 once charging is done; `diag` reports the PMIC's charge current limit. Builds on the voltage fallback for invalid gauge readings. Contributed by Antonio Lourenco (@tozes).
 - Boards with a separate ES7210 microphone ADC (the AMOLED-1.75 and 1.75C, the 1.85C V2 and the LCD-1.54) power it down between recordings instead of running and reading it continuously, which saves battery. Recording starts by draining the audio the I2S channel kept while the ADC was off and dropping 20 ms while it settles. Boards whose microphone shares the speaker's codec keep reading continuously. Contributed by Antonio Lourenco (@tozes).
@@ -55,6 +62,9 @@
 
 ### Hermes plugin
 
+- Send speech as IMA ADPCM to devices that list it in `caps.speaker.formats`; others keep `pcm16`.
+- A hung text-to-speech request no longer leaves the device on "Thinking": each Edge TTS request is capped at 25 s, each spoken reply gets 20 s and one retry, and then the reply goes out as text.
+- Pinyin in brackets after Chinese characters is shown but not read aloud, so the voice says the Chinese once.
 - `battery_log: true` in the gadget platform's `extra` keeps each paired device's battery readings (voltage, percent, charging, USB power) in a CSV under the plugin's data directory, a row every 30 seconds, to calibrate a board's battery percentage from a full discharge. Off by default. Contributed by Antonio Lourenco (@tozes).
 - Spoken replies stay paced after the text-to-speech producer pauses. A sign error in the hub's stall handling let the rest of a reply go out in one burst after the first pause, which could overflow a device's speaker buffer. A fake-clock test now holds every frame within the playback lead, before and after a stall.
 - Enrollment by unapproved devices is bounded: at most 16 may wait to be paired, 4 per network address, and an unapproved record expires an hour after the device's last contact. `hermes gadget pair --yes` approves blindly only when one device is waiting; `hermes gadget pair <device>` picks one. `hermes gadget devices` marks devices still waiting to pair.

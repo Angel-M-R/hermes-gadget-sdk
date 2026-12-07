@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "check.hpp"
+#include "hg/adpcm.hpp"
 #include "hg/app.hpp"
 #include "hg/crypto.hpp"
 #include "hg/protocol.hpp"
@@ -35,11 +36,13 @@ struct FakeHal : hg::Display, hg::AudioIn, hg::AudioOut, hg::Transport, hg::Stor
   std::vector<Value> sent;
   std::vector<std::vector<uint8_t>> sent_binary;
   bool accept_binary = true;
+  std::string reject_text;  // a text message containing this fails to send
   void connect(const std::string& u, const std::string&) override {
     url = u;
     ++connects;
   }
   bool send_text(std::string_view text) override {
+    if (!reject_text.empty() && text.find(reject_text) != std::string_view::npos) return false;
     Value v;
     if (hg::json::parse(text, v)) sent.push_back(v);
     return true;
@@ -408,6 +411,35 @@ TEST("app: a buffered recording expires before a late reconnect") {
   r.advance(10);
   CHECK_EQ(r.fake.count("audio.start"), 1);
   CHECK_EQ(r.fake.count("audio.end"), 0);
+}
+
+TEST("app: a board can send speech at half the microphone rate") {
+  hg::DeviceProfile p = Rig::profile("ws://hermes.local:8765/gadget");
+  p.mic_upload_rate = 8000;
+  Rig r(p);
+  r.bring_online(true);
+  r.app.on_button(hg::Button::Talk, true);
+  const Value* start = r.fake.last("audio.start");
+  CHECK(start != nullptr);
+  if (start) CHECK_EQ((*start)["rate"].as_int(), 8000);
+  std::vector<int16_t> pcm(1601, 1000);  // an odd block: the filter carries the extra sample over
+  for (int i = 0; i < 6; ++i) {
+    r.app.on_mic_samples(pcm.data(), pcm.size());
+    r.advance(100);
+  }
+  size_t samples = 0;
+  bool steady = true;
+  for (auto& b : r.fake.sent_binary) {
+    const size_t n = (b.size() - hg::proto::kBinaryHeader) / 2;
+    samples += n;
+    CHECK(n <= 320);  // 40 ms frames at 8 kHz
+    const auto* s = reinterpret_cast<const int16_t*>(b.data() + hg::proto::kBinaryHeader);
+    for (size_t i = 1; i < n; ++i) steady = steady && s[i] == 1000;  // a constant passes unchanged
+  }
+  CHECK_EQ(samples, size_t(6 * 1601 / 2));
+  CHECK(steady);
+  r.app.on_button(hg::Button::Talk, false);
+  CHECK(r.fake.last("audio.end") != nullptr);
 }
 
 TEST("app: a held recording runs for up to a minute") {
@@ -2349,6 +2381,9 @@ TEST("battery indicator: off by default, follows readings once chosen, and each 
   r.advance(5000);
   CHECK_EQ(int(r.app.model().battery), 7);
   CHECK(r.app.model().battery_low);
+  battery.status = hg::PowerStatus{true, 3400, 7, false, std::nullopt};  // a gauge that can't see USB still warns
+  r.advance(5000);
+  CHECK(r.app.model().battery_low);
   battery.status = hg::PowerStatus{true, 3400, 7, true, true};  // on USB and charging: no longer low
   r.advance(5000);
   CHECK(r.app.model().battery_charging);
@@ -2725,4 +2760,136 @@ TEST("app: the device still gets an identity when its key can't be saved") {
   r.app.begin();
   CHECK(!r.app.device_id().empty());
   CHECK(r.fake.kv.count("device_key") == 0);
+}
+
+TEST("app: reports the previous boot's crash once, the first time it is online") {
+  Rig r;
+  Value report = Value::object();
+  report.set("reset_reason", "panic").set("pc", "0x42001234").set("task", "main");
+  r.app.crash_report = report;
+  r.bring_online(true);
+  const Value* ev = r.fake.last("event");
+  CHECK(ev != nullptr);
+  if (!ev) return;
+  CHECK_EQ((*ev)["name"].as_string(), std::string("crash"));
+  CHECK_EQ((*ev)["data"]["reset_reason"].as_string(), std::string("panic"));
+  CHECK_EQ((*ev)["data"]["pc"].as_string(), std::string("0x42001234"));
+  CHECK(!(*ev)["notify"].as_bool());
+  CHECK(!r.app.crash_report);
+
+  r.app.on_transport_closed("test drop");
+  r.advance(30000);
+  r.app.on_transport_open();
+  r.server(R"({"type":"welcome","session":"s2","heartbeat_s":20,"paired":true})");
+  CHECK_EQ(r.fake.count("event"), 1);
+}
+
+TEST("app: a crash report that fails to send is kept for the next connection") {
+  Rig r;
+  Value report = Value::object();
+  report.set("reset_reason", "panic");
+  r.app.crash_report = report;
+  r.fake.reject_text = "\"crash\"";
+  r.bring_online(true);
+  CHECK_EQ(r.fake.count("event"), 0);
+  CHECK(r.app.crash_report);
+
+  r.fake.reject_text.clear();
+  r.app.on_transport_closed("test drop");
+  r.advance(30000);
+  r.app.on_transport_open();
+  r.server(R"({"type":"welcome","session":"s2","heartbeat_s":20,"paired":true})");
+  CHECK_EQ(r.fake.count("event"), 1);
+  CHECK(!r.app.crash_report);
+}
+
+TEST("ui: a status line above a Chinese reply draws only the lines it has") {
+  // The body's rows shrink for taller Chinese lines; the status line above it
+  // must still draw its own one line, not the rows the body gave up.
+  FakeHal display;
+  hg::Ui ui(display);
+  hg::UiModel m;
+  m.screen = hg::Screen::Responding;
+  m.link = hg::Link::Online;
+  m.title = "Hermes";
+  m.detail = "Speaking";
+  m.body = "My pick is Bing Sheng Pin Wei, 炳胜品味, on the fourth floor of Shenzhen Bay MixC. "
+           "Budget roughly 180 to 300 yuan per person.";
+  CHECK_EQ(ui.detail_rows(m), 1);
+  CHECK(ui.body_rows(m) >= 1);
+  CHECK(ui.body_rows(m) < ui.layout().body_rows - ui.detail_rows(m));
+  for (int scroll = -1; scroll < 12; ++scroll) {
+    m.scroll = scroll;
+    ui.render(m);
+  }
+}
+
+TEST("ui: a Chinese status line takes its taller rows from the body") {
+  FakeHal display;
+  hg::Ui ui(display);
+  hg::UiModel m;
+  m.screen = hg::Screen::Responding;
+  m.link = hg::Link::Online;
+  m.title = "Hermes";
+  m.detail = "正在说话";
+  m.body = "A reply in Latin text that runs over several lines, long enough to need every row the screen has to offer, and more.";
+  CHECK_EQ(ui.detail_rows(m), 1);
+  const int s = ui.layout().body_scale;
+  CHECK(ui.detail_height(m) > hg::Canvas::line_height(s));
+  CHECK(ui.detail_height(m) + ui.body_rows(m) * hg::Canvas::line_height(s) <=
+        ui.layout().body_rows * hg::Canvas::line_height(s));
+  for (int scroll = -1; scroll < 4; ++scroll) {
+    m.scroll = scroll;
+    ui.render(m);
+  }
+}
+
+TEST("app: a compressed reply plays as speech, and the hello offers it") {
+  Rig r;
+  r.app.begin();
+  r.app.on_network(true, "wifi");
+  r.advance(1000);
+  r.app.on_transport_open();
+  const Value* hello = r.fake.last("hello");
+  CHECK(hello != nullptr);
+  if (!hello) return;
+  const Value& formats = (*hello)["caps"]["speaker"]["formats"];
+  CHECK_EQ(formats[0].as_string(), std::string("pcm16"));
+  CHECK_EQ(formats[1].as_string(), std::string("ima-adpcm"));
+  r.server(R"({"type":"challenge","nonce":"bm9uY2U=","enrolled":false})");
+  r.server(R"({"type":"welcome","session":"s1","heartbeat_s":20,"paired":true})");
+
+  r.server(R"({"type":"audio.start","stream":5,"rate":16000,"format":"ima-adpcm"})");
+  CHECK(r.fake.spk_open);
+  std::vector<int16_t> pcm(640, 1200);
+  uint8_t index = 0;
+  std::vector<uint8_t> frame(hg::proto::kBinaryHeader + hg::adpcm::block_bytes(pcm.size()));
+  hg::proto::write_binary_header(frame.data(), hg::proto::Channel::Audio, 5, 0);
+  hg::adpcm::encode(pcm.data(), pcm.size(), index, frame.data() + hg::proto::kBinaryHeader);
+  r.app.on_transport_binary(frame.data(), frame.size());
+  CHECK_EQ(r.fake.spk_samples, size_t(640));
+  // A malformed block is dropped, not played as noise.
+  frame[hg::proto::kBinaryHeader + 2] = 200;
+  r.app.on_transport_binary(frame.data(), frame.size());
+  CHECK_EQ(r.fake.spk_samples, size_t(640));
+  // Formats the device does not know stay silent.
+  r.server(R"({"type":"audio.start","stream":6,"rate":16000,"format":"opus"})");
+  hg::proto::write_binary_header(frame.data(), hg::proto::Channel::Audio, 6, 0);
+  r.app.on_transport_binary(frame.data(), frame.size());
+  CHECK_EQ(r.fake.spk_samples, size_t(640));
+}
+
+TEST("app: a brand that contains Hermes is applied once, however often the screen redraws") {
+  hg::DeviceProfile p = Rig::profile("ws://hermes.local:8765/gadget");
+  p.brand = "Hermes AI";
+  Rig r(p);
+  r.app.begin();
+  r.app.on_network(true, "wifi");
+  r.advance(1000);
+  for (int i = 0; i < 3; ++i) {
+    r.app.on_network(true, "wifi");  // redraw a frame whose text is kept
+    r.advance(100);
+  }
+  CHECK_EQ(r.app.model().headline, std::string("Connecting to Hermes AI"));
+  CHECK_EQ(r.app.model().boot_name, std::string("HERMES AI"));
 }

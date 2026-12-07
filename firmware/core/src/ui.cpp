@@ -56,9 +56,9 @@ class Hash {
 
 std::string fit(std::string_view s, int max_chars) {
   if (max_chars <= 0) return {};
-  if (static_cast<int>(text_length(s)) <= max_chars) return std::string(s);
-  if (max_chars <= 2) return std::string(text_prefix(s, static_cast<size_t>(max_chars)));
-  return std::string(text_prefix(s, static_cast<size_t>(max_chars - 2))) + "..";
+  if (static_cast<int>(text_columns(s)) <= max_chars) return std::string(s);
+  if (max_chars <= 2) return std::string(text_prefix_columns(s, static_cast<size_t>(max_chars)));
+  return std::string(text_prefix_columns(s, static_cast<size_t>(max_chars - 2))) + "..";
 }
 
 int cols_for(int width_px, int scale) { return width_px / (font::kCellWidth * scale); }
@@ -303,7 +303,7 @@ void Ui::render(const UiModel& m) {
 
   uint32_t hashes[4];
   hashes[0] = Hash().add(m.title).val(m.link).val(m.battery).val(m.battery_charging)
-                  .val(m.battery_icon).val(m.battery_text).val(m.battery_low).val(m.usb_power).val(m.language)
+                  .val(m.battery_icon).val(m.battery_text).val(m.battery_low).val(m.usb_power).val(m.wifi).val(m.language)
                   .val(panel_.round && m.screen == Screen::Settings).val(panel_.round && m.settings_hold).get();
   hashes[1] = Hash()
                   .val(m.screen)
@@ -316,7 +316,7 @@ void Ui::render(const UiModel& m) {
                   .val(m.speaker_pressed)
                   .get();
   hashes[2] =
-      Hash().val(m.screen).add(m.detail).add(m.body).val(m.qr ? m.qr->size : 0).add(m.code).val(m.scroll).val(m.color_test)
+      Hash().val(m.screen).add(m.detail).add(m.body).add(m.qr_caption).add(m.boot_name).val(m.qr ? m.qr->size : 0).add(m.code).val(m.scroll).val(m.color_test)
             .val(m.volume).val(m.muted).val(m.large_text).val(m.language).get();
   if (m.qr) hashes[2] = Hash().val(hashes[2]).add(m.qr->modules.data(), m.qr->modules.size()).get();
   hashes[3] = Hash().add(m.hint).val(m.reading).val(m.screen).val(m.language)
@@ -420,17 +420,32 @@ void Ui::draw_top(Canvas& c, const UiModel& m) {
     return;
   }
   const int pad = 3 * s + std::max<int>(panel_.corner_inset, top_inset_);
-  int label_w = Canvas::text_width(label, s);
-  int label_x = w - pad - label_w;
-  c.text(label_x, ty, label, s, kDim);
-  int r = std::max(2, 3 * s / 2 + 1);
-  const int dot_x = label_x - 3 * s - r;
   const int text_mid = ty + font::kGlyphHeight * s / 2;
+  int r = std::max(2, 3 * s / 2 + 1);
+  int dot_x = 0;
+  if (m.wifi >= 0) {
+    // The Wi-Fi bars say what the label would; the dot alone keeps Hermes' state.
+    dot_x = w - pad - r;
+  } else {
+    int label_w = Canvas::text_width(label, s);
+    int label_x = w - pad - label_w;
+    c.text(label_x, ty, label, s, kDim);
+    dot_x = label_x - 3 * s - r;
+  }
   c.fill_circle(dot_x, text_mid, r, dot);
   int title_end = dot_x - r;
+  if (m.wifi >= 0) {
+    title_end -= 4 * s + wifi_width();
+    draw_wifi(c, m, title_end, text_mid);
+  }
   if (m.battery >= 0) {
-    title_end -= 4 * s + battery_width(m);
-    draw_battery(c, m, title_end, text_mid);
+    // A narrow bar keeps the name whole: the battery drops its percent first.
+    UiModel shown = m;
+    const int room = title_end - 4 * s - battery_width(m) - 3 * s - pad;
+    if (m.battery_icon && m.battery_text && cols_for(room, s) < static_cast<int>(text_columns(m.title)))
+      shown.battery_text = false;
+    title_end -= 4 * s + battery_width(shown);
+    draw_battery(c, shown, title_end, text_mid);
   } else if (m.usb_power) {
     title_end -= 4 * s + Canvas::text_width("USB", s);
     c.text(title_end, ty, "USB", s, kDim);
@@ -462,6 +477,26 @@ void Ui::draw_round_battery(const UiModel& m) {
   if (m.battery >= 0) draw_battery(panel, m, (panel_.width - battery_width(m)) / 2, (y0 + y1) / 2);
   else if (m.usb_power) panel.text((panel_.width - width) / 2, y0, "USB", s, kDim);
   display_.flush(0, static_cast<uint16_t>(oy_));
+}
+
+int Ui::wifi_width() const {
+  const int s = layout_.scale;
+  return 4 * std::max(2, s + 1) + 3 * std::max(1, s / 2);
+}
+
+// Four rising bars, lit up to the signal level; all dim, with the first in red,
+// while not joined.
+void Ui::draw_wifi(Canvas& c, const UiModel& m, int x, int cy) {
+  const int s = layout_.scale;
+  const int bw = std::max(2, s + 1), gap = std::max(1, s / 2);
+  const int full = font::kGlyphHeight * s;
+  const int bottom = cy - full / 2 + full;
+  for (int i = 0; i < 4; ++i) {
+    const int bh = std::max(2, full * (i + 1) / 4);
+    uint16_t col = i < m.wifi ? kText : kFaint;
+    if (m.wifi == 0 && i == 0) col = kRed;
+    c.fill_rect(x + i * (bw + gap), bottom - bh, bw, bh, col);
+  }
 }
 
 int Ui::battery_width(const UiModel& m) const {
@@ -593,12 +628,38 @@ void Ui::draw_header(Canvas& c, const UiModel& m) {
   c.fill_rect(4 * s, y0 + hh - 1, info_.width - 8 * s, 1, kFaint);
 }
 
+// Chinese characters stand taller than a line of Latin text: text that holds
+// them uses taller lines, plus room for the first line to rise into, and fewer
+// of those lines fit the same height.
+static int rows_in(int height, bool wide, int s) {
+  if (!wide) return height / Canvas::line_height(s);
+  return (height - font::kWideRise * s) / Canvas::tall_line_height(s);
+}
+
+static int height_of(int rows, bool wide, int s) {
+  if (rows <= 0) return 0;
+  return wide ? font::kWideRise * s + rows * Canvas::tall_line_height(s) : rows * Canvas::line_height(s);
+}
+
+int Ui::detail_rows(const UiModel& m) const {
+  if (m.detail.empty()) return 0;
+  const int s = layout_.body_scale;
+  const int rows = std::max(1, rows_in(layout_.body_rows * Canvas::line_height(s), has_wide(m.detail), s));
+  const int detail = static_cast<int>(wrap_text(m.detail, layout_.body_cols).size());
+  const int max_detail = m.body.empty() ? rows : std::min(2, rows - 1);
+  return std::max(0, std::min(detail, max_detail));
+}
+
+int Ui::detail_height(const UiModel& m) const {
+  return height_of(detail_rows(m), has_wide(m.detail), layout_.body_scale);
+}
+
 int Ui::body_rows(const UiModel& m) const {
-  int rows = layout_.body_rows;
-  if (m.detail.empty()) return rows;
-  int detail = static_cast<int>(wrap_text(m.detail, layout_.body_cols).size());
-  int max_detail = m.body.empty() ? rows : std::min(2, rows - 1);
-  return rows - std::max(0, std::min(detail, max_detail));
+  const int s = layout_.body_scale;
+  const int space = layout_.body_rows * Canvas::line_height(s) - detail_height(m);
+  const bool wide = has_wide(m.body);
+  const int rows = rows_in(space, wide, s);
+  return wide ? std::max(1, rows) : std::max(0, rows);
 }
 
 void Ui::draw_content(Canvas& c, const UiModel& m) {
@@ -626,7 +687,7 @@ void Ui::draw_content(Canvas& c, const UiModel& m) {
 
   if (m.screen == Screen::Boot) {
     int big = s + 2;
-    const char* name = "HERMES";
+    const std::string& name = m.boot_name;
     int cy = (y0 + y1) / 2 - Canvas::line_height(big) / 2;
     c.text((w - Canvas::text_width(name, big)) / 2, cy, name, big, kAccent);
     int sy = cy + Canvas::line_height(big);
@@ -643,11 +704,13 @@ void Ui::draw_content(Canvas& c, const UiModel& m) {
     uint16_t dcol = m.screen == Screen::Error || m.screen == Screen::Offline ? kRed : kDim;
     if (m.screen == Screen::Thinking) dcol = kBlue;
     auto detail_lines = wrap_text(m.detail, layout_.body_cols);
-    int shown = layout_.body_rows - rows;
-    for (int i = 0; i < shown; ++i) {
-      c.text(margin, y, detail_lines[static_cast<size_t>(i)], s, dcol);
-      y += lh;
-    }
+    // Counted on its own: the body's rows also shrink for taller Chinese lines.
+    const int shown = std::min(detail_rows(m), static_cast<int>(detail_lines.size()));
+    const bool wide = has_wide(m.detail);
+    const int pitch = wide ? Canvas::tall_line_height(s) : lh;
+    const int top = y + (wide ? font::kWideRise * s : 0);
+    for (int i = 0; i < shown; ++i) c.text(margin, top + i * pitch, detail_lines[static_cast<size_t>(i)], s, dcol);
+    y += detail_height(m);
   }
   if (m.body.empty() || rows <= 0) return;
 
@@ -656,12 +719,17 @@ void Ui::draw_content(Canvas& c, const UiModel& m) {
   int max_first = std::max(0, total - rows);
   int first = m.scroll < 0 ? max_first : std::min(m.scroll, max_first);
   uint16_t col = m.screen == Screen::Ready ? kDim : kText;
+  int pitch = lh;
+  if (has_wide(m.body)) {
+    pitch = Canvas::tall_line_height(s);
+    y += font::kWideRise * s;  // room for the first line's characters to rise into
+  }
   for (int i = 0; i < rows && first + i < total; ++i) {
-    c.text(margin, y + i * lh, lines[static_cast<size_t>(first + i)], s, col);
+    c.text(margin, y + i * pitch, lines[static_cast<size_t>(first + i)], s, col);
   }
   if (total > rows) {
     // Scroll indicator along the right edge.
-    int track_y = y, track_h = rows * lh;
+    int track_y = y, track_h = rows * pitch;
     int thumb_h = std::max(2 * s, track_h * rows / total);
     int thumb_y = track_y + (track_h - thumb_h) * first / std::max(1, max_first);
     c.fill_rect(w - 2 * s, track_y, s, track_h, kFaint);
@@ -679,21 +747,35 @@ bool Ui::draw_qr(Canvas& c, const UiModel& m, int y0, int y1) {
   const int s = layout_.scale;
   const int lh = Canvas::line_height(s);
   const int margin = 4 * s;
-  const int pad = 4;                     // quiet zone, in modules
-  const int cells = n + 2 * pad;         // the code plus its quiet zone
+  int pad = 4;                           // quiet zone, in modules
+  int cells = n + 2 * pad;               // the code plus its quiet zone
   const int avail_h = y1 - y0 - 2 * margin;
 
   // The code only joins the network: the phone still needs the address, and a
-  // phone that cannot scan needs the name and password. So every line of the
-  // instructions stays on screen, and the code is shown only where it fits
-  // beside them at kMinScale or larger, below which it is not reliably
+  // phone that cannot scan needs the name and password. So the instructions
+  // stay on screen beside the code, or, where they leave it no room, a caption
+  // with the address (the app then offers the full text on another key). The
+  // code is shown only at kMinScale or larger, below which it is not reliably
   // scannable. Otherwise the caller draws the text-only screen.
-  constexpr int kMinScale = 3;
-  const std::vector<std::string> lines = wrap_text(m.body, layout_.body_cols);
-  const int text_rows = static_cast<int>(lines.size());
-  const int reserve = text_rows ? text_rows * lh + 2 * s : 0;
-  const int scale = std::min((w - 2 * margin) / cells, (avail_h - reserve) / cells);
-  if (scale < kMinScale) return false;
+  // A short caption may stand in for the body where the body leaves no room,
+  // and on the smallest screens the quiet zone narrows to two modules: the
+  // white panel still sets the code apart, and phone cameras read it.
+  constexpr int kMinScale = 3;  // in panel pixels
+  const int px = std::max<int>(1, panel_.pixel_scale);
+  std::vector<std::string> lines;
+  int text_rows = 0, reserve = 0, scale = 0;
+  struct Try { const std::string* text; int pad; };
+  for (const Try& t : {Try{&m.body, 4}, Try{&m.qr_caption, 4}, Try{&m.qr_caption, 2}}) {
+    if (t.text == &m.qr_caption && t.text->empty()) break;
+    pad = t.pad;
+    cells = n + 2 * pad;
+    lines = wrap_text(*t.text, layout_.body_cols);
+    text_rows = static_cast<int>(lines.size());
+    reserve = text_rows ? text_rows * lh + 2 * s : 0;
+    scale = std::min((w - 2 * margin) / cells, (avail_h - reserve) / cells);
+    if (scale * px >= kMinScale) break;
+  }
+  if (scale * px < kMinScale) return false;
 
   const int side = cells * scale;
   const int x0 = (w - side) / 2;

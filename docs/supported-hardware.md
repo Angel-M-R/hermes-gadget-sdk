@@ -25,6 +25,14 @@ Check the exact model and connections in [Hardware and wiring](hardware.md), the
 
 Voice needs [speech recognition and text-to-speech configured in Hermes](connect-hermes.md#4-enable-speech). Boards without onboard audio can display replies and accept text through the USB console.
 
+## ESP32-C3 boards
+
+| Board | Controls | Audio |
+|---|---|---|
+| [FoloToy AI Passport](hardware.md#folotoy-ai-passport) | Hold OK to talk; UP and DOWN scroll; hold DOWN to cancel | Onboard microphone and speaker |
+
+Installing Hermes Gadget on the AI Passport replaces its factory firmware; [back up the flash](hardware.md#folotoy-ai-passport) first to keep the option of going back.
+
 ## Raspberry Pi
 
 Raspberry Pi 4 and 5 have an experimental [Linux client](linux.md) for 64-bit Raspberry Pi OS Lite Trixie. Add USB audio, GPIO controls, or a display as needed. ARM64 release packages include the native core and a service installer.
