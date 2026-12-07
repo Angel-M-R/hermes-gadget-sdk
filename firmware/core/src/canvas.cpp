@@ -100,7 +100,23 @@ int Canvas::text(int x, int y, std::string_view s, int scale, uint16_t color) {
   if (scale < 1) scale = 1;
   size_t offset = 0;
   while (offset < s.size()) {
-    const char* g = font::glyph(next_character(s, offset));
+    const uint32_t cp = next_character(s, offset);
+    if (character_columns(cp) > 1) {
+      if (const uint8_t* bits = font::wide_glyph(cp)) {
+        const int top = y - font::kWideRise * scale;
+        for (int row = 0; row < font::kWideSize; ++row) {
+          for (int col = 0; col < font::kWideSize; ++col) {
+            const int bit = row * font::kWideSize + col;
+            if (bits[bit / 8] & (0x80 >> (bit % 8))) fill_rect(x + col * scale, top + row * scale, scale, scale, color);
+          }
+        }
+      } else {
+        text(x + (font::kCellWidth * scale) / 2, y, "?", scale, color);
+      }
+      x += 2 * font::kCellWidth * scale;
+      continue;
+    }
+    const char* g = font::glyph(cp);
     for (int row = 0; row < font::kGlyphHeight; ++row) {
       for (int col = 0; col < font::kGlyphWidth; ++col) {
         if (g[row * font::kGlyphWidth + col] == '#') {
@@ -115,10 +131,12 @@ int Canvas::text(int x, int y, std::string_view s, int scale, uint16_t color) {
 
 int Canvas::text_width(std::string_view s, int scale) {
   if (s.empty()) return 0;
-  return static_cast<int>(text_length(s)) * font::kCellWidth * scale - scale;
+  return static_cast<int>(text_columns(s)) * font::kCellWidth * scale - scale;
 }
 
 int Canvas::line_height(int scale) { return font::kCellHeight * scale; }
+
+int Canvas::tall_line_height(int scale) { return font::kTallCellHeight * scale; }
 
 void Canvas::blit(int x, int y, int w, int h, const uint16_t* src) {
   for (int row = 0; row < h; ++row) {
@@ -135,11 +153,26 @@ void Canvas::blit(int x, int y, int w, int h, const uint16_t* src) {
 std::vector<std::string> wrap_text(std::string_view text, int max_chars) {
   std::vector<std::string> lines;
   if (max_chars < 1) max_chars = 1;
+  const auto max = static_cast<size_t>(max_chars);
   size_t i = 0;
   while (i <= text.size()) {
     size_t nl = text.find('\n', i);
     std::string_view para = text.substr(i, nl == std::string_view::npos ? std::string_view::npos : nl - i);
     std::string line;
+    size_t line_cols = 0;
+    auto flush = [&] {
+      lines.push_back(line);
+      line.clear();
+      line_cols = 0;
+    };
+    auto add = [&](std::string_view part, size_t cols) {
+      if (!line.empty()) {
+        line.push_back(' ');
+        ++line_cols;
+      }
+      line.append(part);
+      line_cols += cols;
+    };
     size_t p = 0;
     while (p < para.size()) {
       while (p < para.size() && para[p] == ' ') ++p;
@@ -148,26 +181,31 @@ std::vector<std::string> wrap_text(std::string_view text, int max_chars) {
       std::string_view word = para.substr(p, end - p);
       p = end;
       if (word.empty()) continue;
-      size_t word_chars = text_length(word);
-      while (word_chars > static_cast<size_t>(max_chars)) {
-        if (!line.empty()) {
-          lines.push_back(line);
-          line.clear();
+      size_t word_cols = text_columns(word);
+      const size_t room = line.empty() ? max : (line_cols + 1 < max ? max - line_cols - 1 : 0);
+      if (word_cols <= room) {
+        add(word, word_cols);
+        continue;
+      }
+      // Chinese breaks between any two characters, so it fills the line first.
+      if (has_wide(word) && room >= 2) {
+        const auto part = text_prefix_columns(word, room);
+        if (!part.empty()) {
+          const size_t part_cols = text_columns(part);
+          add(part, part_cols);
+          word.remove_prefix(part.size());
+          word_cols -= part_cols;
         }
-        const auto part = text_prefix(word, static_cast<size_t>(max_chars));
+      }
+      if (!line.empty()) flush();
+      while (word_cols > max) {
+        auto part = text_prefix_columns(word, max);
+        if (part.empty()) part = text_prefix(word, 1);  // a wide character on a one-column line
         lines.emplace_back(part);
         word.remove_prefix(part.size());
-        word_chars -= static_cast<size_t>(max_chars);
+        word_cols = text_columns(word);
       }
-      if (word.empty()) continue;
-      size_t needed = line.empty() ? word_chars : text_length(line) + 1 + word_chars;
-      if (static_cast<int>(needed) > max_chars) {
-        lines.push_back(line);
-        line.assign(word);
-      } else {
-        if (!line.empty()) line.push_back(' ');
-        line.append(word);
-      }
+      if (!word.empty()) add(word, word_cols);
     }
     lines.push_back(line);
     if (nl == std::string_view::npos) break;

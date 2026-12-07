@@ -35,10 +35,16 @@ class Generations {
 };
 
 // The send queue holds messages plus a few slots only "close this client" may
-// use, so leaving a connection never waits for a slow link to drain.
+// use, so leaving a connection never waits for a slow link to drain. Bulk
+// frames (microphone audio) stop kTxControl slots earlier: on a link slower
+// than the microphone they fill the queue, and the message that ends or
+// cancels the recording must still get through.
 constexpr size_t kTxMessages = 64;
 constexpr size_t kTxReserved = 4;
-inline bool may_queue_message(size_t free_slots) { return free_slots > kTxReserved; }
+constexpr size_t kTxControl = 8;
+inline bool may_queue_message(size_t free_slots, bool bulk = false) {
+  return free_slots > kTxReserved + (bulk ? kTxControl : 0);
+}
 
 constexpr uint8_t kText = 0x1;
 constexpr uint8_t kBinary = 0x2;

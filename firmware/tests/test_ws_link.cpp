@@ -106,6 +106,13 @@ TEST("ws: messages leave the reserved slots free") {
   CHECK(!hg::ws::may_queue_message(0));
 }
 
+TEST("ws: audio frames leave room for the message that ends the recording") {
+  const size_t bulk_floor = hg::ws::kTxReserved + hg::ws::kTxControl;
+  CHECK(hg::ws::may_queue_message(bulk_floor + 1, true));
+  CHECK(!hg::ws::may_queue_message(bulk_floor, true));
+  CHECK(hg::ws::may_queue_message(bulk_floor, false));  // audio.end still fits
+}
+
 TEST("ws: a full queue of messages still has room to close") {
   size_t free_slots = hg::ws::kTxMessages + hg::ws::kTxReserved, queued = 0;
   while (hg::ws::may_queue_message(free_slots)) {

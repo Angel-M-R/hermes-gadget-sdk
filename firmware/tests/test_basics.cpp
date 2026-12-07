@@ -1,13 +1,18 @@
+#include <cmath>
 #include <cstring>
+#include <vector>
 #include <string>
 
 #include "check.hpp"
 #include "hg/canvas.hpp"
+#include "hg/adpcm.hpp"
 #include "hg/crypto.hpp"
+#include "hg/font.hpp"
 #include "hg/json.hpp"
 #include "hg/protocol.hpp"
 #include "hg/qr.hpp"
 #include "hg/setup.hpp"
+#include "hg/text.hpp"
 #include "hg/vad.hpp"
 
 using hg::json::Value;
@@ -156,6 +161,37 @@ TEST("canvas: Spanish characters occupy one cell and stay intact across line bre
   CHECK_EQ(a.text(0, 0, std::string("\xFF") + "😀", 1, 0xFFFF), 12);
 }
 
+TEST("canvas: Chinese characters take two cells and break between characters") {
+  CHECK_EQ(hg::text_columns("不要辣"), size_t(6));
+  CHECK_EQ(hg::text_columns("bu yao la"), size_t(9));
+  CHECK(hg::has_wide("Di 不要辣."));
+  CHECK(!hg::has_wide("niño ǎ “hola”"));
+  CHECK_EQ(hg::Canvas::text_width("你好", 1), hg::Canvas::text_width("abcd", 1));
+  // A run of Chinese fills the line before breaking, and never splits a character.
+  auto lines = hg::wrap_text("Di 不要辣，谢谢。", 10);
+  CHECK_EQ(lines, std::vector<std::string>({"Di 不要辣", "，谢谢。"}));
+  CHECK_EQ(hg::wrap_text("你好你好你", 5), std::vector<std::string>({"你好", "你好", "你"}));
+  CHECK_EQ(hg::text_prefix_columns("你好", 3), std::string_view("你"));
+  // Latin words still move whole to the next line.
+  CHECK_EQ(hg::wrap_text("hola 你好 amigos", 8), std::vector<std::string>({"hola 你", "好", "amigos"}));
+  // The glyphs are drawn, rising above the line's top; a character the font lacks is a '?'.
+  std::vector<uint16_t> px(40 * 20, 0), unknown(40 * 20, 0);
+  hg::Canvas c(px.data(), 40, 20, false), u(unknown.data(), 40, 20, false);
+  CHECK_EQ(c.text(0, 4, "辣a", 1, 0xFFFF), 18);
+  int lit_above = 0;
+  for (int y = 0; y < 4; ++y)
+    for (int x = 0; x < 12; ++x) lit_above += px[static_cast<size_t>(y * 40 + x)] != 0;
+  CHECK(lit_above > 0);
+  CHECK_EQ(u.text(0, 4, "\xF0\xA0\x80\x80", 1, 0xFFFF), 12);  // U+20000: wide, not in the table
+}
+
+TEST("canvas: pinyin tones and typographic punctuation have glyphs") {
+  const char* question = hg::font::glyph('?');
+  for (uint32_t cp : {0x0101u, 0x01CEu, 0x00E0u, 0x011Bu, 0x01D0u, 0x01D2u, 0x01D4u, 0x01DAu, 0x201Cu, 0x2026u, 0x00ABu}) {
+    CHECK(hg::font::glyph(cp) != question);
+  }
+}
+
 TEST("canvas: drawing respects the row clip") {
   std::vector<uint16_t> px(10 * 10, 0);
   hg::Canvas c(px.data(), 10, 10, false);
@@ -194,4 +230,35 @@ TEST("vad: silence alone gives up") {
   hg::Vad::Result r = hg::Vad::Result::Continue;
   for (int i = 0; i < 100 && r == hg::Vad::Result::Continue; ++i) r = vad.feed(quiet.data(), quiet.size());
   CHECK(r == hg::Vad::Result::NoSpeech);
+}
+
+TEST("adpcm: a block decodes back close to the speech it encoded") {
+  std::vector<int16_t> pcm(640);
+  for (size_t i = 0; i < pcm.size(); ++i)
+    pcm[i] = static_cast<int16_t>(9000 * std::sin(i * 0.11) + 3000 * std::sin(i * 0.53));
+  uint8_t index = 0;
+  std::vector<uint8_t> block(hg::adpcm::block_bytes(pcm.size()));
+  CHECK_EQ(block.size(), size_t(324));  // a quarter of pcm16, plus the header
+  CHECK_EQ(hg::adpcm::encode(pcm.data(), pcm.size(), index, block.data()), block.size());
+  // Index carried into the next block: the second one starts adapted.
+  std::vector<uint8_t> second(block.size());
+  hg::adpcm::encode(pcm.data(), pcm.size(), index, second.data());
+  std::vector<int16_t> out(pcm.size());
+  CHECK_EQ(hg::adpcm::samples_in(second.data(), second.size()), pcm.size());
+  CHECK_EQ(hg::adpcm::decode(second.data(), second.size(), out.data(), out.size()), pcm.size());
+  double err = 0, sig = 0;
+  for (size_t i = 0; i < pcm.size(); ++i) {
+    err += std::pow(out[i] - pcm[i], 2);
+    sig += std::pow(pcm[i], 2);
+  }
+  CHECK(10 * std::log10(sig / err) > 20.0);  // better than 20 dB SNR
+  // Odd sample counts pad the last nibble; malformed blocks decode to nothing.
+  std::vector<int16_t> odd(pcm.begin(), pcm.begin() + 7);
+  std::vector<uint8_t> small(hg::adpcm::block_bytes(odd.size()));
+  hg::adpcm::encode(odd.data(), odd.size(), index, small.data());
+  CHECK_EQ(hg::adpcm::samples_in(small.data(), small.size()), size_t(7));
+  const uint8_t bad[4] = {0, 0, 200, 0};
+  CHECK_EQ(hg::adpcm::samples_in(bad, sizeof(bad)), size_t(0));
+  CHECK_EQ(hg::adpcm::decode(bad, sizeof(bad), out.data(), out.size()), size_t(0));
+  CHECK_EQ(hg::adpcm::decode(block.data(), 3, out.data(), out.size()), size_t(0));
 }

@@ -52,6 +52,8 @@ struct UiModel {
   std::string detail;    // secondary line (status phrase, URL, error)
   std::string body;      // main text (reply, card body)
   const qr::Code* qr = nullptr;  // borrowed setup matrix, encoded once by App
+  std::string qr_caption;  // shorter text under the code, when the body does not fit beside it
+  std::string boot_name = "HERMES";  // the boot screen's big word
   std::string code;      // pairing code
   int scroll = -1;       // first visible body line; -1 pins to the end
   uint8_t level = 0;     // microphone level 0..100
@@ -79,6 +81,9 @@ struct UiModel {
   // Top bar: battery charge in percent (-1 = no reading), charging, and USB
   // power with no battery fitted.
   bool usb_power = false;
+  // Top bar Wi-Fi icon, beside the battery: signal bars 1..4 while joined, 0
+  // while not. -1 (ports that report no signal) keeps the text link label.
+  int8_t wifi = -1;
   // Conversation screens on touch boards: the speaker button (top left on the
   // mascot screens, end of the header otherwise), muted, and a finger on it.
   bool speaker_button = false;
@@ -117,6 +122,8 @@ class Ui {
   void flush(int y0, int y1);
   // Body text rows visible on a text screen for this model (after detail lines).
   int body_rows(const UiModel& m) const;
+  // Lines of m.detail shown above the body (at most two when there is a body).
+  int detail_rows(const UiModel& m) const;
   bool title_hit(int x, int y) const {
     const int left = ox_ + (info_.width - layout_.title_w) / 2;
     return x >= left && x < left + layout_.title_w && y >= oy_ && y < oy_ + layout_.top_h;
@@ -150,6 +157,9 @@ class Ui {
   // Draws the battery icon and percent from x, vertically centred on cy.
   void draw_battery(Canvas& c, const UiModel& m, int x, int cy);
   int battery_width(const UiModel& m) const;
+  // Wi-Fi signal bars from x, bottom-aligned with the text centred on cy.
+  void draw_wifi(Canvas& c, const UiModel& m, int x, int cy);
+  int wifi_width() const;
   void draw_round_battery(const UiModel& m);
   struct HeroGeom {
     int size = 0, x = 0, y = 0;  // mascot

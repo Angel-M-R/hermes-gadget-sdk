@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "check.hpp"
+#include "hg/adpcm.hpp"
 #include "hg/app.hpp"
 #include "hg/crypto.hpp"
 #include "hg/protocol.hpp"
@@ -408,6 +409,35 @@ TEST("app: a buffered recording expires before a late reconnect") {
   r.advance(10);
   CHECK_EQ(r.fake.count("audio.start"), 1);
   CHECK_EQ(r.fake.count("audio.end"), 0);
+}
+
+TEST("app: a board can send speech at half the microphone rate") {
+  hg::DeviceProfile p = Rig::profile("ws://hermes.local:8765/gadget");
+  p.mic_upload_rate = 8000;
+  Rig r(p);
+  r.bring_online(true);
+  r.app.on_button(hg::Button::Talk, true);
+  const Value* start = r.fake.last("audio.start");
+  CHECK(start != nullptr);
+  if (start) CHECK_EQ((*start)["rate"].as_int(), 8000);
+  std::vector<int16_t> pcm(1601, 1000);  // an odd block: the filter carries the extra sample over
+  for (int i = 0; i < 6; ++i) {
+    r.app.on_mic_samples(pcm.data(), pcm.size());
+    r.advance(100);
+  }
+  size_t samples = 0;
+  bool steady = true;
+  for (auto& b : r.fake.sent_binary) {
+    const size_t n = (b.size() - hg::proto::kBinaryHeader) / 2;
+    samples += n;
+    CHECK(n <= 320);  // 40 ms frames at 8 kHz
+    const auto* s = reinterpret_cast<const int16_t*>(b.data() + hg::proto::kBinaryHeader);
+    for (size_t i = 1; i < n; ++i) steady = steady && s[i] == 1000;  // a constant passes unchanged
+  }
+  CHECK_EQ(samples, size_t(6 * 1601 / 2));
+  CHECK(steady);
+  r.app.on_button(hg::Button::Talk, false);
+  CHECK(r.fake.last("audio.end") != nullptr);
 }
 
 TEST("app: a held recording runs for up to a minute") {
@@ -2725,4 +2755,82 @@ TEST("app: the device still gets an identity when its key can't be saved") {
   r.app.begin();
   CHECK(!r.app.device_id().empty());
   CHECK(r.fake.kv.count("device_key") == 0);
+}
+
+TEST("app: reports the previous boot's crash once, the first time it is online") {
+  Rig r;
+  Value report = Value::object();
+  report.set("reset_reason", "panic").set("pc", "0x42001234").set("task", "main");
+  r.app.crash_report = report;
+  r.bring_online(true);
+  const Value* ev = r.fake.last("event");
+  CHECK(ev != nullptr);
+  if (!ev) return;
+  CHECK_EQ((*ev)["name"].as_string(), std::string("crash"));
+  CHECK_EQ((*ev)["data"]["reset_reason"].as_string(), std::string("panic"));
+  CHECK_EQ((*ev)["data"]["pc"].as_string(), std::string("0x42001234"));
+  CHECK(!(*ev)["notify"].as_bool());
+  CHECK(!r.app.crash_report);
+
+  r.app.on_transport_closed("test drop");
+  r.advance(30000);
+  r.app.on_transport_open();
+  r.server(R"({"type":"welcome","session":"s2","heartbeat_s":20,"paired":true})");
+  CHECK_EQ(r.fake.count("event"), 1);
+}
+
+TEST("ui: a status line above a Chinese reply draws only the lines it has") {
+  // The body's rows shrink for taller Chinese lines; the status line above it
+  // must still draw its own one line, not the rows the body gave up.
+  FakeHal display;
+  hg::Ui ui(display);
+  hg::UiModel m;
+  m.screen = hg::Screen::Responding;
+  m.link = hg::Link::Online;
+  m.title = "Hermes";
+  m.detail = "Speaking";
+  m.body = "My pick is Bing Sheng Pin Wei, 炳胜品味, on the fourth floor of Shenzhen Bay MixC. "
+           "Budget roughly 180 to 300 yuan per person.";
+  CHECK_EQ(ui.detail_rows(m), 1);
+  CHECK(ui.body_rows(m) >= 1);
+  CHECK(ui.body_rows(m) < ui.layout().body_rows - ui.detail_rows(m));
+  for (int scroll = -1; scroll < 12; ++scroll) {
+    m.scroll = scroll;
+    ui.render(m);
+  }
+}
+
+TEST("app: a compressed reply plays as speech, and the hello offers it") {
+  Rig r;
+  r.app.begin();
+  r.app.on_network(true, "wifi");
+  r.advance(1000);
+  r.app.on_transport_open();
+  const Value* hello = r.fake.last("hello");
+  CHECK(hello != nullptr);
+  if (!hello) return;
+  const Value& formats = (*hello)["caps"]["speaker"]["formats"];
+  CHECK_EQ(formats[0].as_string(), std::string("pcm16"));
+  CHECK_EQ(formats[1].as_string(), std::string("ima-adpcm"));
+  r.server(R"({"type":"challenge","nonce":"bm9uY2U=","enrolled":false})");
+  r.server(R"({"type":"welcome","session":"s1","heartbeat_s":20,"paired":true})");
+
+  r.server(R"({"type":"audio.start","stream":5,"rate":16000,"format":"ima-adpcm"})");
+  CHECK(r.fake.spk_open);
+  std::vector<int16_t> pcm(640, 1200);
+  uint8_t index = 0;
+  std::vector<uint8_t> frame(hg::proto::kBinaryHeader + hg::adpcm::block_bytes(pcm.size()));
+  hg::proto::write_binary_header(frame.data(), hg::proto::Channel::Audio, 5, 0);
+  hg::adpcm::encode(pcm.data(), pcm.size(), index, frame.data() + hg::proto::kBinaryHeader);
+  r.app.on_transport_binary(frame.data(), frame.size());
+  CHECK_EQ(r.fake.spk_samples, size_t(640));
+  // A malformed block is dropped, not played as noise.
+  frame[hg::proto::kBinaryHeader + 2] = 200;
+  r.app.on_transport_binary(frame.data(), frame.size());
+  CHECK_EQ(r.fake.spk_samples, size_t(640));
+  // Formats the device does not know stay silent.
+  r.server(R"({"type":"audio.start","stream":6,"rate":16000,"format":"opus"})");
+  hg::proto::write_binary_header(frame.data(), hg::proto::Channel::Audio, 6, 0);
+  r.app.on_transport_binary(frame.data(), frame.size());
+  CHECK_EQ(r.fake.spk_samples, size_t(640));
 }

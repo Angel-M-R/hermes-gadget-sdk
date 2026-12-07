@@ -33,6 +33,10 @@ struct DisplayInfo {
   // background and bars pure black instead of a dark tint.
   bool emissive = false;
   uint8_t corner_inset = 0;  // extra top-bar inset when no glass radius is known
+  // Each framebuffer pixel covers pixel_scale x pixel_scale panel pixels (small
+  // framebuffers on boards short of RAM). Sizes that must hold physically, like
+  // a scannable QR module, account for it.
+  uint8_t pixel_scale = 1;
 };
 
 // A full-frame RGB565 framebuffer owned by the port (PSRAM on hardware).

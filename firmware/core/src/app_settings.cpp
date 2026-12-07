@@ -290,6 +290,7 @@ bool App::start_wifi_setup() {
   settings_chord_fired_ = false;
   wake_buttons_ = 0;
   wifi_setup_text_ = on_wifi_setup();
+  wifi_setup_details_ = false;
   // Encode the code once here: the model is rebuilt on every frame.
   wifi_setup_qr_ = {};
   if (on_wifi_setup_ap) {
