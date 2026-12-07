@@ -315,7 +315,11 @@ extern "C" void __wrap_esp_panic_handler(panic_info_t* info) {
 #elif CONFIG_IDF_TARGET_ARCH_XTENSA
   if (info->frame) {
     const XtExcFrame* f = static_cast<const XtExcFrame*>(info->frame);
-    c.pc = f->pc;
+    // EPC1 is the faulting instruction itself, so it is kept as it is: the
+    // backtrace helper's "minus 3" is for return addresses only. Should a
+    // window-encoded value ever reach it, its top bits are mapped back into
+    // the code address space, as the helper does.
+    c.pc = (f->pc & 0x80000000) ? ((f->pc & 0x3fffffff) | 0x40000000) : f->pc;
     c.ra = esp_cpu_process_stack_pc(f->a0);  // a0 holds the window bits; this gives the code address
     c.sp = f->a1;
     c.cause = f->exccause;
