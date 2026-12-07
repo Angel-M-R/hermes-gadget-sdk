@@ -1893,16 +1893,25 @@ void App::update_model() {
 }
 
 // Draws the model, with the assistant's name swapped for the board's brand. The
-// swap is made in place, so a frame that changed nothing allocates nothing; a
-// brand that itself contains "Hermes" is shown as it is.
+// swap is made in place, so a frame that changed nothing allocates nothing. A
+// field can keep its text from the frame before, so a "Hermes" that already
+// sits inside the brand (as in "Hermes AI") is left alone: the swap never
+// applies twice.
 void App::render_model() {
   if (!ui_) return;
   const std::string& brand = profile_.brand;
-  if (!brand.empty() && brand.find("Hermes") == std::string::npos) {
+  if (!brand.empty() && brand != "Hermes") {
     UiModel& m = model_;
+    const size_t inner = brand.find("Hermes");  // where "Hermes" sits in the brand, if it does
     for (std::string* s : {&m.title, &m.headline, &m.detail, &m.body, &m.hint, &m.yes, &m.no, &m.qr_caption})
-      for (size_t at = s->find("Hermes"); at != std::string::npos; at = s->find("Hermes", at + brand.size()))
+      for (size_t at = s->find("Hermes"); at != std::string::npos; at = s->find("Hermes", at)) {
+        if (inner != std::string::npos && at >= inner && s->compare(at - inner, brand.size(), brand) == 0) {
+          at += brand.size() - inner;  // already branded
+          continue;
+        }
         s->replace(at, 6, brand);
+        at += brand.size();
+      }
     if (m.boot_name == "HERMES") {
       m.boot_name = brand;
       for (char& c : m.boot_name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));

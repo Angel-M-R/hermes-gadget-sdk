@@ -152,10 +152,11 @@ for the Chinese characters of GB2312 and Big5, CJK punctuation and fullwidth
 forms; no font name is used for the converted data. The license text is in
 firmware/core/third_party/fusion_pixel/OFL.txt and LICENSES/FusionPixel-OFL-1.1.txt.
 The fonts Fusion Pixel draws on keep their own notices, copied from the
-release's LICENSES folder into firmware/core/third_party/fusion_pixel/LICENSES/
-and LICENSES/: Ark Pixel Font, Copyright (c) 2021, TakWolf, SIL Open Font
-License 1.1 (FusionPixel-ArkPixel-OFL-1.1.txt); Cubic 11, with JF Dot M+H 12
-(Copyright (c) 2005 M+ FONTS PROJECT) and M+ BITMAP FONTS (Copyright (C)
-2002-2004 COZ), SIL Open Font License 1.1 (FusionPixel-Cubic11-OFL-1.1.txt);
-Galmuri, Copyright (c) 2019-2025 Lee Minseo, SIL Open Font License 1.1
-(FusionPixel-Galmuri-OFL-1.1.txt).
+release's LICENSES folder: Ark Pixel Font, Copyright (c) 2021, TakWolf, SIL
+Open Font License 1.1; Cubic 11, with JF Dot M+H 12 (Copyright (c) 2005 M+
+FONTS PROJECT) and M+ BITMAP FONTS (Copyright (C) 2002-2004 COZ), SIL Open
+Font License 1.1; Galmuri, Copyright (c) 2019-2025 Lee Minseo, SIL Open Font
+License 1.1. In LICENSES/ they are FusionPixel-ArkPixel-OFL-1.1.txt,
+FusionPixel-Cubic11-OFL-1.1.txt and FusionPixel-Galmuri-OFL-1.1.txt; in
+firmware/core/third_party/fusion_pixel/LICENSES/ they keep the release's
+names, ark-pixel/OFL.txt, cubic-11/OFL.txt and galmuri/LICENSE.txt.

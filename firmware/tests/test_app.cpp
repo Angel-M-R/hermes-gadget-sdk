@@ -2878,3 +2878,18 @@ TEST("app: a compressed reply plays as speech, and the hello offers it") {
   r.app.on_transport_binary(frame.data(), frame.size());
   CHECK_EQ(r.fake.spk_samples, size_t(640));
 }
+
+TEST("app: a brand that contains Hermes is applied once, however often the screen redraws") {
+  hg::DeviceProfile p = Rig::profile("ws://hermes.local:8765/gadget");
+  p.brand = "Hermes AI";
+  Rig r(p);
+  r.app.begin();
+  r.app.on_network(true, "wifi");
+  r.advance(1000);
+  for (int i = 0; i < 3; ++i) {
+    r.app.on_network(true, "wifi");  // redraw a frame whose text is kept
+    r.advance(100);
+  }
+  CHECK_EQ(r.app.model().headline, std::string("Connecting to Hermes AI"));
+  CHECK_EQ(r.app.model().boot_name, std::string("HERMES AI"));
+}
