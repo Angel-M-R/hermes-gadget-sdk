@@ -103,6 +103,10 @@ class AudioOut:
         self._session = session
         self.stream = stream
         self.rate = session.speaker_rate
+        # Devices that decode IMA ADPCM get a quarter of the bytes: speech then keeps
+        # up on slow, high-latency links where pcm16 would stutter.
+        self.format = "ima-adpcm" if "ima-adpcm" in getattr(session, "speaker_formats", ()) else "pcm16"
+        self._encoder = audio.AdpcmEncoder() if self.format == "ima-adpcm" else None
         self._resampler = audio.Resampler(src_rate, self.rate, channels)
         self._frame_bytes = max(2, self.rate * 2 * AUDIO_FRAME_MS // 1000)
         self._buf = bytearray()
@@ -115,7 +119,7 @@ class AudioOut:
 
     async def start(self, *, turn: str | None = None) -> None:
         await self._session.send_json(
-            protocol.message("audio.start", stream=self.stream, rate=self.rate, format="pcm16", turn=turn))
+            protocol.message("audio.start", stream=self.stream, rate=self.rate, format=self.format, turn=turn))
         self._task = asyncio.create_task(self._pump())
 
     def write(self, pcm: bytes) -> None:
@@ -165,7 +169,8 @@ class AudioOut:
                     base = loop.time() - self.sent_seconds
                 elif ahead > PLAYBACK_LEAD_S:
                     await asyncio.sleep(ahead - PLAYBACK_LEAD_S)
-                await self._session.send_binary(protocol.binary(protocol.CHANNEL_AUDIO, self.stream, seq, frame))
+                payload = self._encoder.encode(frame) if self._encoder else frame
+                await self._session.send_binary(protocol.binary(protocol.CHANNEL_AUDIO, self.stream, seq, payload))
                 seq += 1
                 self.sent_seconds += len(frame) / 2 / self.rate
             await self._session.send_json(protocol.message("audio.end", stream=self.stream))
@@ -225,6 +230,14 @@ class DeviceSession:
     def speaker_rate(self) -> int:
         spk = self.caps.get("speaker") or {}
         return int(spk.get("rate") or 16000) if isinstance(spk, dict) else 16000
+
+    @property
+    def speaker_formats(self) -> tuple[str, ...]:
+        """Audio encodings the speaker accepts; pcm16 always."""
+        spk = self.caps.get("speaker") or {}
+        listed = spk.get("formats") if isinstance(spk, dict) else None
+        names = tuple(str(f) for f in listed if isinstance(f, str)) if isinstance(listed, list) else ()
+        return names if "pcm16" in names else ("pcm16", *names)
 
     @property
     def charset(self) -> str:

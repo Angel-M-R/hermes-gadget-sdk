@@ -8,6 +8,7 @@ Run with a Python that can import Hermes, e.g.:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import struct
@@ -252,6 +253,37 @@ def test_a_device_can_speak_with_its_own_tts_provider(gadget, make_sim, monkeypa
         paths, _ = gadget.run(turn(knight))
     assert paths and calls == ["piper", None]  # a failing provider falls back to the profile's voice
     assert "piper speech failed: piper-tts not installed" in caplog.text  # and says why
+
+
+def test_a_hung_speech_engine_gives_up_and_the_reply_goes_out_as_text(gadget, make_sim, monkeypatch, caplog):
+    import gateway.platforms.base as base
+    import hermes_gadget_plugin.adapter as adapter_mod
+
+    device = _paired_sim(gadget, make_sim).status()["device_id"]
+    a = gadget.adapter
+    attempts = []
+
+    async def hung(self, text_content, *args, **kwargs):
+        attempts.append(text_content)
+        await asyncio.sleep(3600)  # a stalled Edge websocket never answers
+
+    monkeypatch.setattr(base.BasePlatformAdapter, "_synthesize_auto_tts", hung)
+    monkeypatch.setattr(base.BasePlatformAdapter, "_wants_auto_tts", lambda self, event, *args, **kw: True)
+    monkeypatch.setattr(adapter_mod, "_TTS_ATTEMPT_SECONDS", 0.2)
+
+    async def turn():
+        a._wants_auto_tts(types.SimpleNamespace(source=types.SimpleNamespace(chat_id=device)), "s", None, "Hola", [])
+        return await a._synthesize_auto_tts("Hola", types.SimpleNamespace(chat_id=device))
+
+    with caplog.at_level("WARNING"):
+        assert gadget.run(turn()) == ([], None)
+    assert attempts == ["Hola", "Hola"]  # one retry, then text only
+    assert "sending the reply as text" in caplog.text
+
+
+def test_pinyin_after_chinese_is_not_read_aloud(gadget):
+    text = gadget.adapter.prepare_tts_text("Say 不要辣 (bù yào là) to the waiter.")
+    assert "不要辣" in text and "bù" not in text
 
 
 def test_whole_file_tts_is_decoded_resampled_and_played(gadget, make_sim, tmp_path):

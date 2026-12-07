@@ -91,6 +91,11 @@ SLASH_CONFIRM_TTL_S = 300  # mirrors tools.slash_confirm.DEFAULT_TIMEOUT_SECONDS
 # list of choices and an italic note on typed replies. A device keeps the first two.
 _CHOICE_LIST = re.compile(r"^\s*[•*-]\s", re.MULTILINE)
 _ITALIC_NOTE = re.compile(r"^_.*_$", re.DOTALL)
+# Chinese written for the screen as characters then their pinyin in brackets,
+# "不要辣 (bù yào là)": the voice says the characters once, not the romanization too.
+_PINYIN_AFTER_HANZI = re.compile(
+    r"([\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]+)\s*[(\uff08]"
+    r"([^()\uff08\uff09\n]*[A-Za-z][^()\uff08\uff09\n]*)[)\uff09]")
 
 
 def _flag(value: Any, default: bool) -> bool:
@@ -153,6 +158,33 @@ def confirm_text(title: str, message: str, charset: str = "ascii") -> Tuple[str,
     head = textfmt.for_device(kept.pop(0), charset) if kept else ""
     detail = textfmt.for_device(" ".join(kept), charset)
     return head or textfmt.for_device(title, charset), detail
+
+
+# Edge TTS can hang on a stalled websocket. Hermes's own 60 s limit never fires (its worker pool
+# waits for the stuck thread on exit), which leaves the device on "Thinking" forever. So: each
+# Edge request is cut off inside its own event loop (the thread exits), and every spoken reply
+# gets a deadline and one retry; after that the reply goes out as text only.
+_TTS_ATTEMPT_SECONDS = 20.0
+_EDGE_REQUEST_SECONDS = 25.0
+
+
+def _bound_edge_tts() -> None:
+    try:
+        from tools import tts_tool
+    except Exception:  # an older Hermes without this module: nothing to wrap
+        return
+    original = getattr(tts_tool, "_generate_edge_tts", None)
+    if original is None or getattr(original, "_gadget_bounded", False):
+        return
+
+    async def bounded(*args, **kwargs):
+        return await asyncio.wait_for(original(*args, **kwargs), _EDGE_REQUEST_SECONDS)
+
+    bounded._gadget_bounded = True
+    tts_tool._generate_edge_tts = bounded
+
+
+_bound_edge_tts()
 
 
 class GadgetAdapter(BasePlatformAdapter, HubDelegate):
@@ -673,7 +705,22 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
         _speaking_to.set(str(event.source.chat_id) if wants else "")
         return wants
 
-    async def _synthesize_auto_tts(self, text_content: str) -> Tuple[List[str], Optional[str]]:
+    def prepare_tts_text(self, text: str) -> str:
+        return super().prepare_tts_text(_PINYIN_AFTER_HANZI.sub(r"\1", text or ""))
+
+    async def _synthesize_auto_tts(self, text_content: str, *args, **kwargs) -> Tuple[List[str], Optional[str]]:
+        for attempt in (1, 2):
+            try:
+                return await asyncio.wait_for(
+                    self._synthesize_auto_tts_once(text_content, *args, **kwargs), _TTS_ATTEMPT_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning("[%s] speech for %s took over %.0fs (attempt %d of 2)", self.name,
+                               _speaking_to.get() or "?", _TTS_ATTEMPT_SECONDS, attempt)
+        logger.warning("[%s] no speech for %s; sending the reply as text", self.name, _speaking_to.get() or "?")
+        return [], None
+
+    async def _synthesize_auto_tts_once(self, text_content: str, *args, **kwargs) -> Tuple[List[str], Optional[str]]:
+        # Newer Hermes also passes the turn's source; older versions do not.
         # A device with its own provider speaks with it; the profile's voice is the fallback.
         provider = self._tts_providers.get(_speaking_to.get())
         if provider:
@@ -682,7 +729,7 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
                 return paths, requested
             logger.warning("[%s] %s speech failed for %s; using the profile's voice", self.name, provider,
                            _speaking_to.get())
-        return await super()._synthesize_auto_tts(text_content)
+        return await super()._synthesize_auto_tts(text_content, *args, **kwargs)
 
     async def _synthesize_with(self, provider: str, text_content: str) -> Tuple[List[str], Optional[str]]:
         """Hermes's auto-TTS with the provider named, as the base class does it otherwise."""
