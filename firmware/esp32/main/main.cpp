@@ -216,7 +216,11 @@ extern "C" void app_main(void) {
   }
   if (board.mic.enabled && g_mic.begin(board.mic)) hal.mic = &g_mic;
   if (board.speaker.enabled && g_speaker.begin(board.speaker)) hal.speaker = &g_speaker;
-  if (board.cw2017 && g_cw2017.begin(i2c_bus, board.cw2017_profile)) hal.power = &g_cw2017;
+  if (board.cw2017 && g_cw2017.begin(i2c_bus, board.cw2017_profile)) {
+    hal.power = &g_cw2017;
+    // The CW2017 can't see USB, so the board counts as on battery: Wi-Fi retries back off.
+    g_wifi.on_battery = [] { return true; };
+  }
   if (board.axp2101 && g_power.begin(i2c_bus)) {
     hal.power = &g_power;
     if (board.axp_power_key) g_power.use_power_key();
@@ -257,6 +261,7 @@ extern "C" void app_main(void) {
   profile.board = board.name;
   profile.firmware = version;
   profile.default_name = CONFIG_HG_DEFAULT_NAME;
+  profile.extra_commands = {"wifi-scan"};  // port_console.cpp
   profile.brand = CONFIG_HG_BRAND_NAME;
   profile.default_server_url = CONFIG_HG_DEFAULT_SERVER_URL;
   profile.default_access_token = CONFIG_HG_DEFAULT_ACCESS_TOKEN;

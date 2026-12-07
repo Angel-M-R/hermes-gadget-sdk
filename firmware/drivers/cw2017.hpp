@@ -24,8 +24,10 @@ class Cw2017 final : public Power {
   using Read = std::function<bool(uint8_t reg, uint8_t* data, size_t len)>;
   using Write = std::function<bool(uint8_t reg, uint8_t value)>;
   using Delay = std::function<void(uint32_t ms)>;
+  using Profile = uint8_t[kProfileSize];
 
-  Cw2017(Read read, Write write, Delay delay, const uint8_t* profile)
+  // The profile's length is part of its type, so a short table doesn't compile.
+  Cw2017(Read read, Write write, Delay delay, const Profile* profile)
       : read_(std::move(read)), write_(std::move(write)), delay_(std::move(delay)), profile_(profile) {}
 
   enum class Begin : uint8_t {
@@ -54,7 +56,7 @@ class Cw2017 final : public Power {
   Read read_;
   Write write_;
   Delay delay_;
-  const uint8_t* profile_;
+  const Profile* profile_;
 };
 
 }  // namespace hg

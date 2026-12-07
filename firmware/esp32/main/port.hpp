@@ -495,7 +495,7 @@ class AdcButtons {
 // A CellWise CW2017 fuel gauge (BoardConfig::cw2017).
 class Cw2017Power final : public hg::Power {
  public:
-  bool begin(i2c_master_bus_handle_t bus, const uint8_t* profile);
+  bool begin(i2c_master_bus_handle_t bus, const hg::Cw2017::Profile* profile);
   std::optional<hg::PowerStatus> read() override { return chip_->read(); }
   bool can_power_off() const override { return false; }
   bool power_off() override { return false; }
@@ -545,7 +545,8 @@ class EspUpdater final : public hg::Updater {
 // radio is busy); json() is {"scanning","scanned","networks":[{"ssid","rssi",
 // "open"}]} from the last finished scan, strongest first, one entry per name.
 bool wifi_scan_begin();
-void wifi_scan_done();  // from the WIFI_EVENT_SCAN_DONE handler
+void wifi_scan_finished();  // WIFI_EVENT_SCAN_DONE handler: only marks the scan as done
+void wifi_scan_collect();   // app task (Wifi::tick): reads a finished scan's results
 std::string wifi_scan_json();
 bool wifi_scanning();
 

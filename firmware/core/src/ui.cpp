@@ -628,23 +628,38 @@ void Ui::draw_header(Canvas& c, const UiModel& m) {
   c.fill_rect(4 * s, y0 + hh - 1, info_.width - 8 * s, 1, kFaint);
 }
 
+// Chinese characters stand taller than a line of Latin text: text that holds
+// them uses taller lines, plus room for the first line to rise into, and fewer
+// of those lines fit the same height.
+static int rows_in(int height, bool wide, int s) {
+  if (!wide) return height / Canvas::line_height(s);
+  return (height - font::kWideRise * s) / Canvas::tall_line_height(s);
+}
+
+static int height_of(int rows, bool wide, int s) {
+  if (rows <= 0) return 0;
+  return wide ? font::kWideRise * s + rows * Canvas::tall_line_height(s) : rows * Canvas::line_height(s);
+}
+
 int Ui::detail_rows(const UiModel& m) const {
   if (m.detail.empty()) return 0;
-  const int rows = layout_.body_rows;
+  const int s = layout_.body_scale;
+  const int rows = std::max(1, rows_in(layout_.body_rows * Canvas::line_height(s), has_wide(m.detail), s));
   const int detail = static_cast<int>(wrap_text(m.detail, layout_.body_cols).size());
   const int max_detail = m.body.empty() ? rows : std::min(2, rows - 1);
   return std::max(0, std::min(detail, max_detail));
 }
 
+int Ui::detail_height(const UiModel& m) const {
+  return height_of(detail_rows(m), has_wide(m.detail), layout_.body_scale);
+}
+
 int Ui::body_rows(const UiModel& m) const {
-  int rows = layout_.body_rows - detail_rows(m);
-  // Chinese characters stand taller than a line of Latin text: the body then
-  // uses taller lines, and fewer of them fit.
-  if (has_wide(m.body)) {
-    const int s = layout_.body_scale;
-    rows = std::max(1, (rows * Canvas::line_height(s) - font::kWideRise * s) / Canvas::tall_line_height(s));
-  }
-  return rows;
+  const int s = layout_.body_scale;
+  const int space = layout_.body_rows * Canvas::line_height(s) - detail_height(m);
+  const bool wide = has_wide(m.body);
+  const int rows = rows_in(space, wide, s);
+  return wide ? std::max(1, rows) : std::max(0, rows);
 }
 
 void Ui::draw_content(Canvas& c, const UiModel& m) {
@@ -691,10 +706,11 @@ void Ui::draw_content(Canvas& c, const UiModel& m) {
     auto detail_lines = wrap_text(m.detail, layout_.body_cols);
     // Counted on its own: the body's rows also shrink for taller Chinese lines.
     const int shown = std::min(detail_rows(m), static_cast<int>(detail_lines.size()));
-    for (int i = 0; i < shown; ++i) {
-      c.text(margin, y, detail_lines[static_cast<size_t>(i)], s, dcol);
-      y += lh;
-    }
+    const bool wide = has_wide(m.detail);
+    const int pitch = wide ? Canvas::tall_line_height(s) : lh;
+    const int top = y + (wide ? font::kWideRise * s : 0);
+    for (int i = 0; i < shown; ++i) c.text(margin, top + i * pitch, detail_lines[static_cast<size_t>(i)], s, dcol);
+    y += detail_height(m);
   }
   if (m.body.empty() || rows <= 0) return;
 

@@ -438,8 +438,10 @@ void App::h_welcome(const json::Value& m) {
   attempts_ = 0;
   paired_ = m["paired"].as_bool();
   if (crash_report) {
-    emit_event("crash", std::move(*crash_report), false);
-    crash_report.reset();
+    // Kept until a send succeeds, so a link that drops now retries on the next welcome.
+    json::Value msg = proto::message("event");
+    msg.set("name", "crash").set("data", *crash_report).set("notify", false);
+    if (send(msg)) crash_report.reset();
   }
   int hb = static_cast<int>(m["heartbeat_s"].as_int(20));
   heartbeat_ms_ = static_cast<uint32_t>(std::max(5, std::min(300, hb))) * 1000u;
@@ -1699,7 +1701,8 @@ void App::update_model() {
     const auto& p = *power_status_;
     m.battery = static_cast<int8_t>(std::min<int>(*p.battery_percent, 100));
     m.battery_charging = p.charging == true;
-    m.battery_low = *p.battery_percent <= 10 && p.external_power == false;
+    // Unknown external power counts as on battery: a gauge that can't see USB still warns.
+    m.battery_low = *p.battery_percent <= 10 && p.external_power != true;
   }
 
   switch (phase_) {
@@ -1870,7 +1873,7 @@ void App::update_model() {
   bool keeps_detail = m.screen == Screen::Pairing || m.screen == Screen::Boot || m.screen == Screen::Prompt;
   if (!notice_.empty() && !keeps_detail) m.detail = notice_;
   if (m.screen == Screen::Ready && m.hero && power_status_ && power_status_->battery_percent &&
-      *power_status_->battery_percent <= 10 && power_status_->external_power == false)
+      *power_status_->battery_percent <= 10 && power_status_->external_power != true)
     m.detail = tr("Low battery: connect USB");
   if (!hint_flash_.empty()) m.hint = hint_flash_;
   if (quick_controls_open_) {
@@ -1889,22 +1892,23 @@ void App::update_model() {
   if (!display_sleeping_) render_model();
 }
 
-// Draws the model, with the assistant's name swapped for the board's brand.
+// Draws the model, with the assistant's name swapped for the board's brand. The
+// swap is made in place, so a frame that changed nothing allocates nothing; a
+// brand that itself contains "Hermes" is shown as it is.
 void App::render_model() {
   if (!ui_) return;
-  if (profile_.brand.empty() || profile_.brand == "Hermes") {
-    ui_->render(model_);
-    return;
+  const std::string& brand = profile_.brand;
+  if (!brand.empty() && brand.find("Hermes") == std::string::npos) {
+    UiModel& m = model_;
+    for (std::string* s : {&m.title, &m.headline, &m.detail, &m.body, &m.hint, &m.yes, &m.no, &m.qr_caption})
+      for (size_t at = s->find("Hermes"); at != std::string::npos; at = s->find("Hermes", at + brand.size()))
+        s->replace(at, 6, brand);
+    if (m.boot_name == "HERMES") {
+      m.boot_name = brand;
+      for (char& c : m.boot_name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
   }
-  UiModel m = model_;
-  auto rebrand = [&](std::string& s) {
-    for (size_t at = s.find("Hermes"); at != std::string::npos; at = s.find("Hermes", at + profile_.brand.size()))
-      s.replace(at, 6, profile_.brand);
-  };
-  for (std::string* s : {&m.title, &m.headline, &m.detail, &m.body, &m.hint, &m.yes, &m.no, &m.qr_caption}) rebrand(*s);
-  m.boot_name = profile_.brand;
-  for (char& c : m.boot_name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-  ui_->render(m);
+  ui_->render(model_);
 }
 
 // --------------------------------------------------------------------------
@@ -1984,8 +1988,11 @@ std::string App::console(std::string_view raw) {
     std::string keys;
     for (const char* k : kSettingKeys) keys += std::string(" ") + k;
     for (const auto& k : profile_.extra_settings) keys += " " + k;
+    std::string extra;
+    for (const auto& c : profile_.extra_commands) extra += " | " + c;
     return "@help commands: status | diag [log] | get <key> | set <key> <value> | say <text> | talk | release | "
-           "cancel | new-session | settings [close] | wifi-setup [close] | yes | no | reconnect | forget-key | factory-reset   keys:" + keys;
+           "cancel | new-session | settings [close] | wifi-setup [close] | yes | no | reconnect | forget-key | factory-reset" +
+           extra + "   keys:" + keys;
   }
   if (cmd == "status") return "@status " + status_json();
   if (cmd == "wifi-setup") {

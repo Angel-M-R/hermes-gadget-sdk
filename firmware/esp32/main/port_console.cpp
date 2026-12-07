@@ -1,5 +1,8 @@
 // Serial console: every line goes to hg::App::console() on the app task, so the
 // same commands work here, in the simulator and from `hermes-gadget provision`.
+// The one exception is `wifi-scan`, which waits for the radio here, on the
+// console task, so the app keeps running meanwhile; `help` lists it through
+// DeviceProfile::extra_commands.
 #include "port.hpp"  // first: pulls in FreeRTOS.h ahead of task.h/queue.h
 
 #include <cstdio>

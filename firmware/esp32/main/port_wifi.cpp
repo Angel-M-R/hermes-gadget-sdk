@@ -153,11 +153,12 @@ void Wifi::tick(hg::App& app, uint32_t now) {
   if (configured_ && retry_.due(now, battery_) && esp_wifi_connect() != ESP_OK) retry_.start_failed(now);
   hold_while_attempting();
   keep_awake_while_busy(app, now);
+  wifi_scan_collect();
 }
 
 void Wifi::on_event(void*, const char* base, int32_t id, void* data) {
   if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
-    wifi_scan_done();
+    wifi_scan_finished();  // the results are read on the app task (Wifi::tick)
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
     events::post(EventType::WifiStarted);
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {

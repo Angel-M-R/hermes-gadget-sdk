@@ -96,6 +96,20 @@ _ITALIC_NOTE = re.compile(r"^_.*_$", re.DOTALL)
 _PINYIN_AFTER_HANZI = re.compile(
     r"([\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]+)\s*[(\uff08]"
     r"([^()\uff08\uff09\n]*[A-Za-z][^()\uff08\uff09\n]*)[)\uff09]")
+# Only romanization goes unspoken: every word a pinyin syllable (Latin letters,
+# ü, tone marks, an optional tone number) and at least one with a tone, so
+# "文件 (PDF)" or "深圳湾 (Shenzhen Bay)" keep their brackets.
+_PINYIN_WORD = re.compile(r"[a-z\u00e0-\u00fc\u0100-\u01dc]+[1-5]?", re.IGNORECASE)
+_PINYIN_TONE = re.compile(r"[\u0101\u00e1\u01ce\u00e0\u0113\u00e9\u011b\u00e8\u012b\u00ed\u01d0\u00ec"
+                          r"\u014d\u00f3\u01d2\u00f2\u016b\u00fa\u01d4\u00f9\u01d6\u01d8\u01da\u01dc]|[a-z\u00fc][1-5]\b",
+                          re.IGNORECASE)
+
+
+def _drop_pinyin(match: "re.Match[str]") -> str:
+    words = [w for w in re.split(r"[\s'\u2019\-]+", match.group(2).strip()) if w]
+    if words and all(_PINYIN_WORD.fullmatch(w) for w in words) and _PINYIN_TONE.search(match.group(2)):
+        return match.group(1)
+    return match.group(0)
 
 
 def _flag(value: Any, default: bool) -> bool:
@@ -706,7 +720,7 @@ class GadgetAdapter(BasePlatformAdapter, HubDelegate):
         return wants
 
     def prepare_tts_text(self, text: str) -> str:
-        return super().prepare_tts_text(_PINYIN_AFTER_HANZI.sub(r"\1", text or ""))
+        return super().prepare_tts_text(_PINYIN_AFTER_HANZI.sub(_drop_pinyin, text or ""))
 
     async def _synthesize_auto_tts(self, text_content: str, *args, **kwargs) -> Tuple[List[str], Optional[str]]:
         for attempt in (1, 2):

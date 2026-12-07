@@ -57,6 +57,8 @@ struct DeviceProfile {
   // Board-specific settings the console accepts besides the core ones. Changes
   // reach the port through App::on_setting_changed.
   std::vector<std::string> extra_settings;
+  // Console commands the port answers itself, listed by `help` after the core's.
+  std::vector<std::string> extra_commands;
   // A physical key beside the screen, marked by an icon next to it: the edge
   // it sits on ('l' or 'r'; 0 = no icon) and its height as an offset in pixels
   // from the screen's vertical centre.

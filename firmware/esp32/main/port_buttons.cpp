@@ -75,7 +75,7 @@ const char* role_name(AdcKeysConfig::Role role) {
 
 bool AdcButtons::begin(const AdcKeysConfig& cfg) {
   cfg_ = cfg;
-  if (cfg.gpio < 0 || cfg.count == 0) return false;
+  if (cfg.gpio < 0 || cfg.count == 0 || cfg.count > hg::AdcKeys::kMaxKeys) return false;
   adc_unit_t unit;
   if (adc_oneshot_io_to_channel(cfg.gpio, &unit, &channel_) != ESP_OK || unit != ADC_UNIT_1) {
     ESP_LOGE(kAdcTag, "GPIO %d is not an ADC1 pin", cfg.gpio);

@@ -6,7 +6,7 @@ namespace hgp {
 
 bool RgbDisplay::begin(const LcdConfig& cfg, i2c_master_bus_handle_t) {
   cfg_ = cfg;
-  ESP_LOGE("hg.rgb", "RGB panels need a chip with an RGB LCD peripheral (ESP32-S3)");
+  ESP_LOGE("hg.lcd.rgb", "RGB panels need a chip with an RGB LCD peripheral (ESP32-S3)");
   return false;
 }
 

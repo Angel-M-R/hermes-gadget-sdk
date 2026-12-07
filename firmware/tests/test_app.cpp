@@ -36,11 +36,13 @@ struct FakeHal : hg::Display, hg::AudioIn, hg::AudioOut, hg::Transport, hg::Stor
   std::vector<Value> sent;
   std::vector<std::vector<uint8_t>> sent_binary;
   bool accept_binary = true;
+  std::string reject_text;  // a text message containing this fails to send
   void connect(const std::string& u, const std::string&) override {
     url = u;
     ++connects;
   }
   bool send_text(std::string_view text) override {
+    if (!reject_text.empty() && text.find(reject_text) != std::string_view::npos) return false;
     Value v;
     if (hg::json::parse(text, v)) sent.push_back(v);
     return true;
@@ -2379,6 +2381,9 @@ TEST("battery indicator: off by default, follows readings once chosen, and each 
   r.advance(5000);
   CHECK_EQ(int(r.app.model().battery), 7);
   CHECK(r.app.model().battery_low);
+  battery.status = hg::PowerStatus{true, 3400, 7, false, std::nullopt};  // a gauge that can't see USB still warns
+  r.advance(5000);
+  CHECK(r.app.model().battery_low);
   battery.status = hg::PowerStatus{true, 3400, 7, true, true};  // on USB and charging: no longer low
   r.advance(5000);
   CHECK(r.app.model().battery_charging);
@@ -2779,6 +2784,25 @@ TEST("app: reports the previous boot's crash once, the first time it is online")
   CHECK_EQ(r.fake.count("event"), 1);
 }
 
+TEST("app: a crash report that fails to send is kept for the next connection") {
+  Rig r;
+  Value report = Value::object();
+  report.set("reset_reason", "panic");
+  r.app.crash_report = report;
+  r.fake.reject_text = "\"crash\"";
+  r.bring_online(true);
+  CHECK_EQ(r.fake.count("event"), 0);
+  CHECK(r.app.crash_report);
+
+  r.fake.reject_text.clear();
+  r.app.on_transport_closed("test drop");
+  r.advance(30000);
+  r.app.on_transport_open();
+  r.server(R"({"type":"welcome","session":"s2","heartbeat_s":20,"paired":true})");
+  CHECK_EQ(r.fake.count("event"), 1);
+  CHECK(!r.app.crash_report);
+}
+
 TEST("ui: a status line above a Chinese reply draws only the lines it has") {
   // The body's rows shrink for taller Chinese lines; the status line above it
   // must still draw its own one line, not the rows the body gave up.
@@ -2795,6 +2819,26 @@ TEST("ui: a status line above a Chinese reply draws only the lines it has") {
   CHECK(ui.body_rows(m) >= 1);
   CHECK(ui.body_rows(m) < ui.layout().body_rows - ui.detail_rows(m));
   for (int scroll = -1; scroll < 12; ++scroll) {
+    m.scroll = scroll;
+    ui.render(m);
+  }
+}
+
+TEST("ui: a Chinese status line takes its taller rows from the body") {
+  FakeHal display;
+  hg::Ui ui(display);
+  hg::UiModel m;
+  m.screen = hg::Screen::Responding;
+  m.link = hg::Link::Online;
+  m.title = "Hermes";
+  m.detail = "正在说话";
+  m.body = "A reply in Latin text that runs over several lines, long enough to need every row the screen has to offer, and more.";
+  CHECK_EQ(ui.detail_rows(m), 1);
+  const int s = ui.layout().body_scale;
+  CHECK(ui.detail_height(m) > hg::Canvas::line_height(s));
+  CHECK(ui.detail_height(m) + ui.body_rows(m) * hg::Canvas::line_height(s) <=
+        ui.layout().body_rows * hg::Canvas::line_height(s));
+  for (int scroll = -1; scroll < 4; ++scroll) {
     m.scroll = scroll;
     ui.render(m);
   }

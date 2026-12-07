@@ -22,6 +22,9 @@
 #include "sdkconfig.h"
 #if CONFIG_IDF_TARGET_ARCH_RISCV
 #include "riscv/rvruntime-frames.h"
+#elif CONFIG_IDF_TARGET_ARCH_XTENSA
+#include "esp_cpu_utils.h"
+#include "xtensa_context.h"
 #endif
 
 namespace hgp::diag {
@@ -284,7 +287,10 @@ void log_crash_report() {
 
 // The panic handler, wrapped (-Wl,--wrap=esp_panic_handler in CMakeLists.txt):
 // note where and why, and the last log lines, then panic as usual. It runs with
-// the system stopped: no locks, no allocation, no logging.
+// the system stopped: no locks, no allocation, no logging. ESP-IDF's
+// panicHandler re-enables the flash cache before it calls esp_panic_handler,
+// with or without CONFIG_ESP_PANIC_HANDLER_IRAM, so this code in flash and the
+// log buffer in PSRAM are readable here.
 extern "C" void __real_esp_panic_handler(panic_info_t* info);
 extern "C" void __wrap_esp_panic_handler(panic_info_t* info) {
   using namespace hgp::diag;
@@ -305,6 +311,15 @@ extern "C" void __wrap_esp_panic_handler(panic_info_t* info) {
     c.sp = f->sp;
     c.cause = f->mcause;
     c.value = f->mtval;
+  }
+#elif CONFIG_IDF_TARGET_ARCH_XTENSA
+  if (info->frame) {
+    const XtExcFrame* f = static_cast<const XtExcFrame*>(info->frame);
+    c.pc = f->pc;
+    c.ra = esp_cpu_process_stack_pc(f->a0);  // a0 holds the window bits; this gives the code address
+    c.sp = f->a1;
+    c.cause = f->exccause;
+    c.value = f->excvaddr;
   }
 #endif
   c.log_len = 0;

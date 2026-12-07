@@ -36,23 +36,23 @@ bool Cw2017::profile_matches(bool& matches) {
   if (!(value & kUpdateFlag)) return true;
   for (size_t i = 0; i < kProfileSize; ++i) {
     if (!reg(static_cast<uint8_t>(kProfile + i), value)) return false;
-    if (value != profile_[i]) return true;
+    if (value != (*profile_)[i]) return true;
   }
   matches = true;
   return true;
 }
 
 bool Cw2017::write_profile() {
-  if (!restart_into(kSleep)) return false;
-  for (size_t i = 0; i < kProfileSize; ++i) {
-    if (!write_(static_cast<uint8_t>(kProfile + i), profile_[i])) return false;
-  }
+  const Profile& profile = *profile_;
+  bool ok = restart_into(kSleep);
+  for (size_t i = 0; ok && i < kProfileSize; ++i) ok = write_(static_cast<uint8_t>(kProfile + i), profile[i]);
   uint8_t value = 0;
-  for (size_t i = 0; i < kProfileSize; ++i) {
-    if (!reg(static_cast<uint8_t>(kProfile + i), value) || value != profile_[i]) return false;
-  }
-  if (!reg(kSocAlert, value) || !write_(kSocAlert, value | kUpdateFlag)) return false;
-  return restart_into(kActive);
+  for (size_t i = 0; ok && i < kProfileSize; ++i)
+    ok = reg(static_cast<uint8_t>(kProfile + i), value) && value == profile[i];
+  ok = ok && reg(kSocAlert, value) && write_(kSocAlert, value | kUpdateFlag);
+  // Woken again even after a failure, so the gauge never stays asleep.
+  const bool awake = restart_into(kActive);
+  return ok && awake;
 }
 
 Cw2017::Begin Cw2017::begin(uint32_t ready_ms) {

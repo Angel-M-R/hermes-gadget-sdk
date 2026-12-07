@@ -61,7 +61,7 @@ void WsTransport::connect(const std::string& url, const std::string& subprotocol
   cfg.buffer_size = kBufferSize;
   cfg.task_stack = 6144;
   cfg.disable_auto_reconnect = true;  // hg::App owns retry and backoff
-  cfg.network_timeout_ms = 20000;  // TLS on an ESP32-C3 alone takes ~6 s
+  cfg.network_timeout_ms = 20000;  // TLS takes ~6 s on an ESP32-C3, more over a slow, distant link
   cfg.ping_interval_sec = 0;          // the protocol has its own heartbeat
   // Every event names the connection it belongs to: a client still being torn
   // down on the send task must not be mistaken for the current one.

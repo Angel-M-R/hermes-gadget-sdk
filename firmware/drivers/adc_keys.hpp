@@ -27,12 +27,14 @@ class AdcKeys {
   explicit AdcKeys(const Config& config) : config_(config) {}
 
   // The key a raw reading falls in, kNone when released, or -2 when the reading
-  // sits in no window (two keys at once, or a contact mid-bounce).
+  // sits in no window (a contact mid-bounce, or a voltage between windows). Two
+  // keys held together are not reliably told apart: their voltage can land in
+  // another key's window.
   int classify(int mv) const {
     if (mv < 0) return -2;
     if (mv >= config_.released_min_mv) return kNone;
     uint16_t low = 0;
-    for (int i = 0; i < config_.count; ++i) {
+    for (int i = 0; i < config_.count && i < kMaxKeys; ++i) {
       if (mv >= low && mv < config_.max_mv[i]) return i;
       low = config_.max_mv[i];
     }

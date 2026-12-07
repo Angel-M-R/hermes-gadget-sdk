@@ -116,6 +116,11 @@ bool SpiDisplay::begin(const LcdConfig& cfg, i2c_master_bus_handle_t i2c_bus) {
   }
   const int scale = std::max<int>(1, cfg.pixel_scale);
   const int fb_w = cfg.width / scale, fb_h = cfg.height / scale;
+  if (fb_w * scale != cfg.width || fb_h * scale != cfg.height) {
+    ESP_LOGE(TAG, "pixel_scale %d does not divide the %ux%u panel", scale, static_cast<unsigned>(cfg.width),
+             static_cast<unsigned>(cfg.height));
+    return false;
+  }
   const size_t px = static_cast<size_t>(fb_w) * fb_h;
   fb_ = static_cast<uint16_t*>(heap_caps_malloc(px * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!fb_) fb_ = static_cast<uint16_t*>(heap_caps_malloc(px * 2, MALLOC_CAP_8BIT));

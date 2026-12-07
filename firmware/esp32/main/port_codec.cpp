@@ -320,9 +320,24 @@ void CodecSpeaker::task(void* arg) {
   int32_t* stereo = self->stereo_;
   auto& pa = self->pa_;
   bool playing = false;
+  // Priming applies to the stream buffer only: boards with an I2S amplifier
+  // (pa) receive from its own queue, which keeps its own timing.
   size_t prime = kPrimeBytes;  // bytes to gather before (re)starting; 0 while flowing
   TickType_t prime_since = 0;
   for (;;) {
+    // A flush comes first: begin() asks for one before a reply's audio arrives,
+    // so emptying the buffer after gathering would throw that audio away.
+    if (self->flush_.exchange(false)) {
+      if (pa) {
+        // abort() already emptied the queue and turned the amplifier off.
+        esp_codec_dev_set_out_mute(self->dev_, true);
+        playing = false;
+      } else {
+        xStreamBufferReset(self->buffer_);
+      }
+      prime = kPrimeBytes;
+      prime_since = xTaskGetTickCount();
+    }
     if (pa || !self->open_.load() || !prime) {
       prime_since = xTaskGetTickCount();  // gathering, when it starts, is timed from here
     } else {
@@ -332,15 +347,6 @@ void CodecSpeaker::task(void* arg) {
         continue;
       }
       prime = 0;
-    }
-    if (self->flush_.exchange(false)) {
-      if (pa) {
-        // abort() already emptied the queue and turned the amplifier off.
-        esp_codec_dev_set_out_mute(self->dev_, true);
-        playing = false;
-      } else {
-        xStreamBufferReset(self->buffer_);
-      }
     }
     uint32_t generation = 0;
     size_t got = pa ? pa->receive(chunk, sizeof(chunk), generation)

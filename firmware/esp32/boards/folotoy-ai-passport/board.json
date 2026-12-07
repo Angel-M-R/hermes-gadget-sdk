@@ -1,6 +1,6 @@
 {
   "title": "FoloToy AI Passport",
-  "summary": "ESP32-C3 card with a 240x320 screen, microphone, speaker and three keys.",
+  "summary": "ESP32-C3 card with a 240x320 screen, microphone, speaker and three keys. Experimental.",
   "docs": "docs/hardware.md#folotoy-ai-passport",
   "ready_made": true
 }

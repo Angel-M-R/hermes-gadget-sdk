@@ -198,7 +198,7 @@ class AdpcmEncoder:
 
 def adpcm_decode(block: bytes) -> bytes:
     """pcm16 for one block (the reference the firmware's decoder matches)."""
-    if len(block) < ADPCM_HEADER or block[2] > 88 or block[3] > 1:
+    if len(block) < ADPCM_HEADER or block[2] > 88 or block[3] > 1 or block[3] > (len(block) - ADPCM_HEADER) * 2:
         raise ValueError("malformed ADPCM block")
     predictor = int.from_bytes(block[0:2], "little", signed=True)
     index = block[2]

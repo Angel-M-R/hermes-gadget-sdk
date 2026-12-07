@@ -124,6 +124,8 @@ class Ui {
   int body_rows(const UiModel& m) const;
   // Lines of m.detail shown above the body (at most two when there is a body).
   int detail_rows(const UiModel& m) const;
+  // Pixels the status lines take, taller when they hold Chinese characters.
+  int detail_height(const UiModel& m) const;
   bool title_hit(int x, int y) const {
     const int left = ox_ + (info_.width - layout_.title_w) / 2;
     return x >= left && x < left + layout_.title_w && y >= oy_ && y < oy_ + layout_.top_h;

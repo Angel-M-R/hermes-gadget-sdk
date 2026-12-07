@@ -300,7 +300,7 @@ BoardConfig make() {
   b.adc_keys.count = 3;
   b.adc_keys.released_min_mv = 1900;
   b.cw2017 = true;
-  b.cw2017_profile = kPassportBatteryProfile;
+  b.cw2017_profile = &kPassportBatteryProfile;
   b.talk_label = "OK";
   b.cancel_label = "hold DOWN";
   return b;

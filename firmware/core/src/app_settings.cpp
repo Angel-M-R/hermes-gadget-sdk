@@ -247,7 +247,7 @@ void App::settings_model() {
         if (p.battery_mv) m.body += std::to_string(*p.battery_mv) + " mV\n";
         if (p.charging) m.body += *p.charging ? tr("Charging\n") : tr("Not charging\n");
         if (p.external_power) m.body += *p.external_power ? tr("USB power\n") : tr("No USB power\n");
-        if (p.battery_percent && *p.battery_percent <= 10 && p.external_power == false) m.body += std::string(tr("Low battery: connect USB.")) + "\n";
+        if (p.battery_percent && *p.battery_percent <= 10 && p.external_power != true) m.body += std::string(tr("Low battery: connect USB.")) + "\n";
       }
     if (battery_readable()) {  // nothing to choose when no percentage can appear
       static const char* const kShown[] = {"Icon", "Percent", "Both", "Off"};

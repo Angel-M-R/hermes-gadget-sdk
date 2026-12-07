@@ -1,6 +1,7 @@
 #include "port.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <string>
@@ -110,6 +111,7 @@ namespace {
 std::mutex g_scan_mutex;
 std::string g_scan_list = "[]";  // JSON array from the last finished scan
 bool g_scanning = false, g_scanned = false;
+std::atomic<bool> g_scan_finished{false};  // set on the event task, read on the app task
 }  // namespace
 
 bool wifi_scan_begin() {
@@ -126,9 +128,13 @@ bool wifi_scan_begin() {
   return true;
 }
 
-// On WIFI_EVENT_SCAN_DONE: one entry per name, strongest first. Hidden
-// networks have no name and are left to the page's "Other" field.
-void wifi_scan_done() {
+void wifi_scan_finished() { g_scan_finished = true; }
+
+// After WIFI_EVENT_SCAN_DONE: one entry per name, strongest first. Hidden
+// networks have no name and are left to the page's "Other" field. Runs on the
+// app task, since the default event loop's stack is small.
+void wifi_scan_collect() {
+  if (!g_scan_finished.exchange(false)) return;
   uint16_t count = 0;
   esp_wifi_scan_get_ap_num(&count);
   count = std::min<uint16_t>(count, 30);
@@ -182,8 +188,16 @@ std::string Wifi::start_setup() {
         (station.ip.addr & station.netmask.addr) == (inet_addr("192.168.4.1") & station.netmask.addr)) return {};
     uint8_t mac[6];
     if (esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP) != ESP_OK) return {};
+    // The network name is the brand (at most 24 bytes, cut between characters) and
+    // the MAC's last two bytes: 32 bytes is the most an SSID holds.
+    std::string brand = CONFIG_HG_BRAND_NAME[0] ? CONFIG_HG_BRAND_NAME : "Hermes";
+    if (brand.size() > 24) {
+      size_t cut = 24;
+      while (cut > 0 && (static_cast<unsigned char>(brand[cut]) & 0xC0) == 0x80) --cut;  // UTF-8 continuation
+      brand.resize(cut);
+    }
     char name[33];
-    std::snprintf(name, sizeof(name), "%.24s-%02X%02X", CONFIG_HG_BRAND_NAME[0] ? CONFIG_HG_BRAND_NAME : "Hermes", mac[4], mac[5]);
+    std::snprintf(name, sizeof(name), "%s-%02X%02X", brand.c_str(), mac[4], mac[5]);
     {
       std::lock_guard<std::mutex> lock(setup_mutex_);
       ap_name_ = name;

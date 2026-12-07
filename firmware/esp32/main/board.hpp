@@ -238,7 +238,7 @@ struct BoardConfig {
   // A CellWise CW2017 fuel gauge on the I2C bus, and the 80-byte battery profile
   // it must hold for its state of charge to be right (written when it differs).
   bool cw2017 = false;
-  const uint8_t* cw2017_profile = nullptr;
+  const uint8_t (*cw2017_profile)[80] = nullptr;  // hg::Cw2017::Profile
   int status_led = -1;
   const char* talk_label = "TALK";
   const char* cancel_label = "CANCEL";

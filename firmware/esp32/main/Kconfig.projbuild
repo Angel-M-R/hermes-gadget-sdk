@@ -12,9 +12,10 @@ menu "Hermes Gadget"
         string "Assistant name on screen"
         default "Hermes"
         help
-            Replaces "Hermes" in what the display shows, for a device that
-            presents the assistant under another name. The protocol and the
-            server it connects to do not change.
+            Replaces "Hermes" in what the display shows, in the setup Wi-Fi
+            network's name and on the setup page, for a device that presents
+            the assistant under another name. The protocol and the server it
+            connects to do not change.
 
     menu "Defaults (overridable from the serial console)"
         config HG_DEFAULT_NAME

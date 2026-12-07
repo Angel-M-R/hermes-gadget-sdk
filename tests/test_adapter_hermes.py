@@ -284,6 +284,10 @@ def test_a_hung_speech_engine_gives_up_and_the_reply_goes_out_as_text(gadget, ma
 def test_pinyin_after_chinese_is_not_read_aloud(gadget):
     text = gadget.adapter.prepare_tts_text("Say 不要辣 (bù yào là) to the waiter.")
     assert "不要辣" in text and "bù" not in text
+    # Only romanization: other notes after Chinese are still spoken.
+    assert "PDF" in gadget.adapter.prepare_tts_text("Open 文件 (PDF) first.")
+    assert "Shenzhen Bay" in gadget.adapter.prepare_tts_text("Meet at 深圳湾 (Shenzhen Bay).")
+    assert "hao3" not in gadget.adapter.prepare_tts_text("你好 (ni3 hao3)")
 
 
 def test_whole_file_tts_is_decoded_resampled_and_played(gadget, make_sim, tmp_path):

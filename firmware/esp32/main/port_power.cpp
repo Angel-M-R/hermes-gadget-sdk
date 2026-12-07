@@ -39,8 +39,12 @@ void AxpPower::use_power_key() {
 
 namespace hgp {
 
-bool Cw2017Power::begin(i2c_master_bus_handle_t bus, const uint8_t* profile) {
-  if (!bus || i2c_master_probe(bus, hg::Cw2017::kAddress, 50) != ESP_OK) return false;
+bool Cw2017Power::begin(i2c_master_bus_handle_t bus, const hg::Cw2017::Profile* profile) {
+  if (!bus) return false;
+  if (i2c_master_probe(bus, hg::Cw2017::kAddress, 50) != ESP_OK) {
+    ESP_LOGW("hg.power", "CW2017 fuel gauge not found at 0x%02X", hg::Cw2017::kAddress);
+    return false;
+  }
   i2c_device_config_t cfg = {};
   cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
   cfg.device_address = hg::Cw2017::kAddress;
